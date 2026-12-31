@@ -2,6 +2,7 @@
 //! turn into the other along the light and shapes in both. No GPU here.
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use crate::blend::{self, Blend, Traits, Why};
 use crate::travel::Scene;
 use std::path::Path;
 use windows::core::*;
@@ -21,10 +22,21 @@ pub enum Turn {
     Match,
     /// Only if things in A were found again in B.
     Travel,
+    /// The camera flies through A, a haze lit by both, and out into B.
+    Flight,
+    /// The strongest shape of A becomes that of B.
+    Shape,
+    /// The light of A sinks to a glow, and that glow lights B.
+    Glow,
+    /// A breaks into strokes, and each goes where B needs its colour.
+    Grains,
 }
 
 impl Turn {
-    pub const ALL: [Self; 7] = [Self::Melt, Self::Bleed, Self::Silk, Self::Rings, Self::Depth, Self::Match, Self::Travel];
+    pub const ALL: [Self; 11] = [
+        Self::Melt, Self::Bleed, Self::Silk, Self::Rings, Self::Depth, Self::Match, Self::Travel,
+        Self::Flight, Self::Shape, Self::Glow, Self::Grains,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -35,6 +47,10 @@ impl Turn {
             Self::Depth => "depth",
             Self::Match => "match",
             Self::Travel => "travel",
+            Self::Flight => "flight",
+            Self::Shape => "shape",
+            Self::Glow => "glow",
+            Self::Grains => "grains",
         }
     }
 }
@@ -445,16 +461,28 @@ pub struct Maps {
     /// What suits these two best, and what does if shapes are not to be moved.
     pub turn: Turn,
     pub plain: Turn,
+    /// Why it is `turn`.
+    pub why: Why,
+    /// What the choice went by. Only known while it is made.
+    pub traits: Traits,
+    pub lines: [blend::Found; 2],
+    /// What the transitions from `Turn::Flight` on need.
+    pub blend: Box<Blend>,
     /// The pictures taken apart. None = not looked at.
     pub scene: Option<Box<Scene>>,
 }
 
 impl Maps {
-    /// Adds what Travel needs. It is chosen if things were surely found again, unless the whole scene is the same.
-    pub fn with(mut self, s: Scene) -> Self {
-        if self.plain != Turn::Rings && s.trust >= crate::travel::TRUSTED && (self.turn != Turn::Match || s.marked) {
-            self.turn = Turn::Travel;
-        }
+    /// Adds what was found in the pictures, which may change what suits them.
+    pub fn with(mut self, mut s: Scene) -> Self {
+        let (shapes, fit) = blend::shapes([&self.lines[0], &self.lines[1]], [s.main[0].as_ref(), s.main[1].as_ref()]);
+        (self.blend.shapes, self.blend.fit) = (shapes, fit);
+        self.blend.layers = s.layers.take();
+        let t = &mut self.traits;
+        (t.lines, t.fit) = (shapes.map(|s| s.kind == blend::Kind::Line), fit);
+        (t.trust, t.marked) = (s.trust, s.marked);
+        t.near = s.main[0].map_or(0.0, |f| std::f32::consts::PI * f.shape.size * f.shape.size);
+        (self.turn, self.plain, self.why) = suggest(t);
         self.scene = Some(Box::new(s));
         self
     }
@@ -464,9 +492,15 @@ impl Maps {
         match chosen {
             None => self.turn,
             Some(Turn::Match) if self.alike <= MATCHED || self.plain == Turn::Rings => self.plain,
-            Some(Turn::Travel) if self.scene.is_none() || self.plain == Turn::Rings => self.plain,
+            Some(Turn::Travel) if self.scene.as_ref().is_none_or(|s| s.ties.is_empty()) || self.plain == Turn::Rings => self.plain,
             Some(t) => t,
         }
+    }
+
+    /// For the log: what plays, and why if we chose it.
+    pub fn told(&self, chosen: Option<Turn>) -> String {
+        let name = self.play(chosen).name();
+        if chosen.is_none() { format!("{name}: {}", self.why.text()) } else { name.into() }
     }
 }
 
@@ -521,11 +555,24 @@ pub fn maps(a: &Img, b: &Img) -> Maps {
 
     let (na, nb) = (nearness(&la, &ea), nearness(&lb, &eb));
     let first = na.with(&ra, |n, l| 0.8 * n + 0.2 * (1.0 - l)).blur(1).even();
-    let (shift, alike) = follow(a, b, w, h);
+    let ((shift, alike), lines, blend) = std::thread::scope(|s| {
+        let way = s.spawn(|| follow(a, b, w, h));
+        let lines = [blend::line(a), blend::line(b)];
+        let blend = blend::blend(a, b, [&lines[0], &lines[1]]);
+        (way.join().unwrap_or_else(|_| (vec![[0; 4]; w * h], 0.0)), lines, Box::new(blend))
+    });
     let alike = if alike.is_finite() { alike.clamp(0.0, 1.0) } else { 0.0 };
-    let mut m = Maps { w: w as u32, h: h as u32, arrive: pack([&ink, &melt, &silk, &na.blur(w / 24)]), relief: pack([&ra, &rb, &first, &nb.blur(w / 24)]), shift, alike, turn: Turn::Melt, plain: Turn::Melt, scene: None };
-    (m.turn, m.plain) = suggest(alike, &pa, &pb, &ea);
-    m
+    let traits = Traits {
+        alike,
+        apart: (0..3).map(|c| pa[c].with(&pb[c], |x, y| (x - y).abs()).average()).sum::<f32>() / 3.0,
+        light: [la.average(), lb.average()],
+        busy: [ea.average(), eb.average()],
+        lines: [true; 2],
+        fit: blend.fit,
+        ..Default::default()
+    };
+    let (turn, plain, why) = suggest(&traits);
+    Maps { w: w as u32, h: h as u32, arrive: pack([&ink, &melt, &silk, &na.blur(w / 24)]), relief: pack([&ra, &rb, &first, &nb.blur(w / 24)]), shift, alike, turn, plain, why, traits, lines, blend, scene: None }
 }
 
 /// How far the two pictures move against each other, spot by spot, from coarse to fine. Compares the direction of outlines,
@@ -660,18 +707,28 @@ fn follow(a: &Img, b: &Img, w: usize, h: usize) -> (Vec<[i16; 4]>, f32) {
 
 /// Above this, shapes can be moved into place without anyone wondering where they went.
 pub const MATCHED: f32 = 0.62;
+/// Below this, a picture has so little detail that folds in it show well.
+const CALM: f32 = 0.025;
 
-fn suggest(alike: f32, a: &[Map; 3], b: &[Map; 3], ea: &Map) -> (Turn, Turn) {
-    let apart = (0..3).map(|c| a[c].with(&b[c], |x, y| (x - y).abs()).average()).sum::<f32>() / 3.0;
-    let (la, lb) = (light(a).average(), light(b).average());
-    let plain = match () {
-        _ if apart < 0.012 => return (Turn::Rings, Turn::Rings), // the same picture has nowhere to move
-        _ if la - lb > 0.15 => Turn::Bleed, // dark ink shows on light paper
-        _ if lb - la > 0.15 => Turn::Silk,  // and folds show on light cloth
-        _ if ea.average() > 0.04 => Turn::Depth, // enough in it to pass by
-        _ => Turn::Melt,
+/// What suits two pictures best, what does if nothing in them is to be moved, and why.
+pub fn suggest(t: &Traits) -> (Turn, Turn, Why) {
+    let [la, lb] = t.light;
+    let (plain, why) = match () {
+        _ if t.apart < 0.012 => return (Turn::Rings, Turn::Rings, Why::Same), // the same picture has nowhere to move
+        _ if la - lb > 0.15 => (Turn::Glow, Why::Dusk),
+        _ if lb - la > 0.15 => (Turn::Glow, Why::Dawn),
+        _ if t.busy[0].min(t.busy[1]) > 0.05 => (Turn::Grains, Why::Busy),
+        _ if t.near > 0.02 => (Turn::Flight, Why::Near),
+        _ if t.busy[0].max(t.busy[1]) < CALM => (Turn::Silk, Why::Calm),
+        _ => (Turn::Flight, Why::Unlike),
     };
-    (if alike > MATCHED { Turn::Match } else { plain }, plain)
+    match () {
+        _ if t.marked => (Turn::Travel, plain, Why::Marked),
+        _ if t.alike > MATCHED => (Turn::Match, plain, Why::Scene),
+        _ if t.trust >= crate::travel::TRUSTED => (Turn::Travel, plain, Why::Things),
+        _ if t.fit > 0.6 => (Turn::Shape, plain, if t.lines == [true; 2] { Why::Horizons } else { Why::Shapes }),
+        _ => (plain, plain, why),
+    }
 }
 
 #[cfg(test)]

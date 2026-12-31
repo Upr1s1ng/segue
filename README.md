@@ -21,7 +21,7 @@ Segue is a small Windows 11 app that turns your lock screen into your desktop: u
 1. Open **Segue** from the Start menu and choose **My pictures**.
 2. Drop two pictures on the window, or press a slot to browse. The left one is for the lock screen, the right one for the desktop.
 3. Drag inside a slot to choose which part shows.
-4. Leave the transition on **Auto** or pick one: Melt, Ink, Silk, Ripple, Depth, Match or Travel. Match suits two pictures of the same scene, such as day and night. Travel moves the things both pictures show, such as the Moon, to their new places; **Link things** shows what was found and lets you correct it.
+4. Leave the transition on **Auto** or pick one: Melt, Ink, Silk, Ripple, Depth, Match, Travel, Flight, Shape, Glow or Strokes. Point at one to see it play on your pictures. Auto says in one sentence why it chose what it plays. Match suits two pictures of the same scene, such as day and night. Travel moves the things both pictures show, such as the Moon, to their new places; **Link things** shows what was found and lets you correct it.
 
 Segue keeps its own copies, so you can move or delete the originals. JPG, PNG, BMP, GIF and TIFF always work; WebP, HEIC and AVIF work if Windows can open them. Finding the things in them is done on your PC by a small AI model, which runs for about a second while a pair is being prepared. Your pictures never leave your PC.
 
@@ -34,7 +34,7 @@ Measured on one laptop: Ryzen 7 7730U with its built-in graphics, one 1920×1080
 | Processor at rest | 0 ms over several seconds |
 | Memory at rest | about 8 MB, about 20 MB after the first unlock (the graphics driver keeps a cache) |
 | Graphics time per frame, built-in looks | 2.3 to 5.1 ms, depending on the style |
-| Graphics time per frame, your own pictures | 1.0 to 3.3 ms |
+| Graphics time per frame, your own pictures, in the busiest moment | 3 to 7 ms, depending on the transition |
 | Program size | 2 MB, and 4.6 MB for the model that finds things in your photos |
 
 A frame at 60 Hz has 16.7 ms. If frames cost too much, Segue lowers the size or the frame rate while things move. **Gentle** in Settings does that from the start, and if the graphics driver keeps failing Segue stops animating and shows still pictures. More in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).

@@ -474,6 +474,10 @@ pub struct Panel {
     asked: Option<Pics>,
     /// The user is showing us which thing goes where.
     tie: Option<Tie>,
+    /// The transition under the mouse or in focus, since when, and whether it has had its turn.
+    aim: Option<(usize, f64, bool)>,
+    /// The one that plays without being chosen.
+    tried: Option<usize>,
     ask_at: Option<f64>,
     /// What the preview draws. Behind `set` while pictures are being worked on.
     seen: Paint,
@@ -560,6 +564,8 @@ impl Panel {
             shown,
             asked: None,
             tie: None,
+            aim: None,
+            tried: None,
             ask_at: None,
             grab: None,
             sizes: HashMap::new(),
@@ -1240,9 +1246,52 @@ impl Panel {
         (at(m[0], m[1], a), at(m[2], m[3], b))
     }
 
+    /// What is chosen, or what is being tried out instead.
+    fn worn(&self) -> Paint {
+        let mut paint = self.set.paint();
+        if let (Some(p), Some(i)) = (&mut paint.pics, self.tried) {
+            p.turn = Self::turn(i);
+        }
+        paint
+    }
+
+    fn turn(i: usize) -> Option<Turn> {
+        i.checked_sub(1).map(|i| Turn::ALL[i.min(Turn::ALL.len() - 1)])
+    }
+
+    /// Both pictures are there and nothing else is going on in the preview.
+    fn can_try(&self) -> bool {
+        let there = self.set.paint().pics.is_some_and(|p| self.shown.as_ref().is_some_and(|s| s.pics.same_work(&p)));
+        let free = !self.lib.open && !self.about.open && self.dialog.is_none() && self.tie.is_none() && self.framing.is_none() && self.down.is_none();
+        there && free && self.animations && !self.safe()
+    }
+
+    /// Pointing at a transition plays it on the user's own pictures. It ends on the same desktop as the chosen one.
+    fn try_turn(&mut self, now: f64) {
+        let of = |id| if let Some(Id::Turn(i)) = id { Some(i) } else { None };
+        let aim = of(self.focus.filter(|_| self.keys)).or(of(self.hot));
+        if self.aim.map(|a| a.0) != aim {
+            self.aim = aim.map(|i| (i, now, false));
+        }
+        match self.aim {
+            Some((i, since, false)) if now - since >= AIM_MS && self.can_try() => {
+                self.aim = Some((i, since, true));
+                self.tried = Some(i);
+                self.follow();
+                self.play();
+                self.arrange();
+            }
+            _ if self.tried.is_some() && !self.playing() => {
+                self.tried = None;
+                self.redraw = true;
+            }
+            _ => {}
+        }
+    }
+
     /// Get the preview to where the settings are. Pictures take a moment.
     fn follow(&mut self) {
-        let paint = self.set.paint();
+        let paint = self.worn();
         let Some(p) = paint.pics else {
             if paint != self.seen {
                 self.wear(paint);
@@ -1314,10 +1363,10 @@ impl Panel {
                 let wanted = self.asked.is_some_and(|a| a.same_work(&p));
                 match r {
                     Ok(s) if wanted => {
-                        let was = self.remark();
+                        let was = self.said();
                         self.shown = Some(s);
                         self.follow();
-                        let now = self.remark();
+                        let now = self.said();
                         if !now.is_empty() && now != was {
                             uia::announce(&now);
                         }
@@ -1371,17 +1420,28 @@ impl Panel {
 
     /// Which transition plays, where the choice itself does not say.
     fn remark(&self) -> String {
-        let Some(p) = self.set.paint().pics else {
+        let Some(p) = self.worn().pics else {
             return if self.set.mine { "Choose one, or drop two here".into() } else { String::new() };
         };
         let Some(s) = self.shown.as_ref().filter(|s| s.pics.same_work(&p)) else { return "Getting them ready…".into() };
         let word = controls::turn_word(s.maps.play(p.turn));
         match p.turn {
             None => format!("Auto plays {word}"),
-            Some(Turn::Travel) if self.scene().is_some_and(|s| s.ties.is_empty()) => "Nothing in common, only the focus moves".into(),
+            Some(Turn::Travel) if s.maps.play(p.turn) != Turn::Travel => format!("Nothing in common, so {word} plays"),
             Some(t) if s.maps.play(p.turn) != t => format!("Not alike enough, so {word} plays"),
             _ => String::new(),
         }
+    }
+
+    /// Why Auto chose what it plays.
+    fn reason(&self) -> Option<&'static str> {
+        let p = self.worn().pics.filter(|p| p.turn.is_none())?;
+        self.shown.as_ref().filter(|s| s.pics.same_work(&p)).map(|s| s.maps.why.text())
+    }
+
+    /// Both, for screen readers.
+    fn said(&self) -> String {
+        [Some(self.remark()), self.reason().map(Into::into)].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(". ")
     }
 
     fn focus_on(&mut self, id: Option<Id>) {
@@ -1713,6 +1773,9 @@ impl Panel {
 
     /// Do what `id` is for.
     fn press(&mut self, id: Id) {
+        if !matches!(id, Id::Turn(_)) && self.tried.take().is_some() {
+            self.follow();
+        }
         match id {
             Id::Play => {
                 self.focus_on(None);
@@ -1823,13 +1886,15 @@ impl Panel {
             }
             Id::Turn(i) => {
                 if let Some(p) = self.set.pair {
-                    self.choose(Pics { turn: i.checked_sub(1).map(|i| Turn::ALL[i.min(Turn::ALL.len() - 1)]), ..p });
+                    let going = self.tried == Some(i) && self.playing();
+                    (self.tried, self.aim) = (None, Some((i, self.now, true)));
+                    self.choose(Pics { turn: Self::turn(i), ..p });
                     self.follow();
-                    uia::announce(&self.remark());
+                    uia::announce(&self.said());
                     self.arrange();
                     // At rest they all look the same.
                     let ready = self.seen.pics == self.set.pair && self.item(Id::Play).is_some_and(|i| i.enabled);
-                    if ready {
+                    if ready && !going {
                         self.play();
                     }
                 }
@@ -2141,7 +2206,7 @@ impl Panel {
             return self.lib.moving();
         }
         let sliding = self.items.iter().any(|i| matches!(i.kind, Kind::Toggle(on) if self.knobs.get(&i.id).is_some_and(|k| *k != on as u8 as f32)));
-        sliding || !self.about.open && (self.playing() || self.engine.moving() || self.demo.is_some())
+        sliding || !self.about.open && (self.playing() || self.engine.moving() || self.demo.is_some() || self.tried.is_some() || self.can_try() && self.aim.is_some_and(|a| !a.2))
     }
 
     /// Advance to `now`.
@@ -2178,6 +2243,7 @@ impl Panel {
         while let Some(d) = self.studio.take() {
             self.done(d);
         }
+        self.try_turn(now);
         self.follow();
         if let Some((slot, t)) = self.framing {
             let ready = self.seen == self.set.paint();
@@ -2519,7 +2585,7 @@ impl Panel {
             c.text(&clock(false), R::new(bar.x, bar.y, bar.w - 8.0, 20.0), Font::Tiny, Align::Right, false, color(0xFFFFFF, desk))?;
         }
         let note = if self.safe() { "Still pictures only" } else if self.animations { "Changes apply right away" } else { "Animation effects are off in Windows" };
-        c.text(note, R::new(420.0, 448.0, 368.0, 32.0), Font::Small, Align::Right, false, t.soft)?;
+        c.text(self.reason().filter(|_| !self.safe() && self.animations).unwrap_or(note), controls::NOTE, Font::Small, Align::Right, true, t.soft)?;
 
         for (s, x, y) in controls::headings(self.set.mine) {
             c.text(s, R::new(x, y, 300.0, 20.0), Font::Strong, Align::Left, false, t.text)?;
@@ -3661,6 +3727,37 @@ mod tests {
         assert!(p.remark().starts_with("Not alike enough"), "{}", p.remark());
         wait(&mut p, 12_000.0);
 
+        // Pointing at one plays it once and changes nothing, with the mouse and with the keys.
+        assert!(!p.playing() && !p.moving(), "the one just chosen does not start over");
+        let (kept, rest) = (p.set.pair, settings::get().pair);
+        let r = p.item(Id::Turn(9)).unwrap().r;
+        p.input(In::Move(r.x + 9.0, r.y + 9.0));
+        wait(&mut p, 100.0);
+        assert!(!p.playing(), "passing by is not pointing");
+        wait(&mut p, 300.0);
+        assert!(p.playing() && p.seen.pics.unwrap().turn == Some(Turn::Shape) && p.remark().is_empty());
+        p.draw().unwrap();
+        p.input(In::Leave);
+        wait(&mut p, 100.0);
+        assert!(p.playing(), "it may finish");
+        wait(&mut p, 12_000.0);
+        assert!(!p.moving() && p.seen == p.set.paint() && p.tried.is_none());
+        p.input(In::Focus(Id::Turn(8)));
+        key(&mut p, VK_RIGHT);
+        wait(&mut p, 400.0);
+        assert!(p.playing() && p.seen.pics.unwrap().turn == Some(Turn::Shape));
+        key(&mut p, VK_LEFT);
+        wait(&mut p, 400.0);
+        assert!(p.playing() && p.seen.pics.unwrap().turn == Some(Turn::Flight), "the next one starts at once");
+        assert!((p.set.pair, settings::get().pair) == (kept, rest));
+        key(&mut p, VK_RETURN);
+        assert!(p.playing() && p.set.pair.unwrap().turn == Some(Turn::Flight) && p.tried.is_none());
+        p.input(In::Leave);
+        click(&mut p, Id::Turn(0));
+        assert!(p.reason().is_some() && p.said().starts_with("Auto plays") && p.said().ends_with('.'), "{}", p.said());
+        wait(&mut p, 12_000.0);
+        assert!(!p.moving());
+
         // The upright photo can be moved, with the keys and by hand; the wide one fits only nearly.
         let at = |p: &Panel| p.set.pair.unwrap().b.pos;
         assert!(p.item(Id::Pos(1)).unwrap().enabled);
@@ -3799,10 +3896,13 @@ mod tests {
         let (p, _one) = panel(true, 1.0);
         let c = &p.stage.canvas;
         for t in controls::TURNS {
-            assert!(c.width(t, Font::Small) < 40.0, "{t}");
+            assert!(c.width(t, Font::Small) < 54.0, "{t}");
             assert!(c.width(&format!("Not alike enough, so {t} plays"), Font::Small) < controls::REMARK.w);
+            assert!(c.width(&format!("Nothing in common, so {t} plays"), Font::Small) < controls::REMARK.w);
         }
-        assert!(c.width("Nothing in common, only the focus moves", Font::Small) < controls::REMARK.w);
+        for w in crate::blend::Why::ALL {
+            assert!(c.width(w.text(), Font::Small) < 1.8 * controls::NOTE.w, "two lines: {}", w.text());
+        }
         assert!(c.width("Link things", Font::Body) < 118.0 - 40.0 && c.width("Start over", Font::Body) < 88.0 && c.width(TIE_HELP, Font::Small) < 540.0);
         for s in library::looks().map(|l| l.name).chain(["Own colours", "Library", "My pictures"]) {
             assert!(c.width(s, Font::Small) < 112.0, "{s} {}", c.width(s, Font::Small));

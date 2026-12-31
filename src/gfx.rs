@@ -1,4 +1,5 @@
 //! One Direct3D 11 device and the fluid shaders, drawing to any number of surfaces.
+use crate::blend::{Blend, Kind};
 use crate::engine::Look;
 use crate::log;
 use crate::pair::{Img, Maps, Pics, Turn};
@@ -83,13 +84,11 @@ pub struct Gfx {
     styles: RefCell<[Option<Program>; Style::ALL.len()]>,
     ps_overlay: ID3D11PixelShader,
     cb: ID3D11Buffer,
-    /// Where everything is in this frame, for `Turn::Travel`.
+    /// Where everything is in this frame, for `Turn::Travel` and those after it.
     stage: ID3D11Buffer,
     smp: ID3D11SamplerState,
     blend: ID3D11BlendState,
     clock: Clock,
-    /// In the order of `Turn::ALL`
-    turns: [ID3D11PixelShader; Turn::ALL.len()],
     /// Only while something moves: at rest the pictures are where they are shown and nowhere else.
     pairs: RefCell<Vec<Pair>>,
 }
@@ -109,6 +108,9 @@ macro_rules! code {
 /// In the order of `Style::ALL`
 static STYLES: [&[u8]; Style::ALL.len()] = code!("ribbons" "blobs" "ink" "aurora" "paper" "chrome" "glass" "dunes" "threads" "contours" "stars" "dots");
 
+/// In the order of `Turn::ALL`
+static TURNS: [&[u8]; Turn::ALL.len()] = code!("melt" "bleed" "silk" "rings" "depth" "match" "travel" "flight" "shape" "glow" "grains");
+
 /// The user's two pictures on the GPU for one size of screen, and the maps that lead one into the other.
 struct Pair {
     pics: Pics,
@@ -117,8 +119,21 @@ struct Pair {
     a: ID3D11ShaderResourceView,
     /// From slot 2 on, whatever the shader of this turn reads.
     rest: Vec<Option<ID3D11ShaderResourceView>>,
-    path: Option<Path>,
+    stage: Stage,
+    ps: ID3D11PixelShader,
+    /// Only for `Turn::Grains`: what draws the strokes, and how many there are.
+    strokes: Option<(Program, u32)>,
 }
+
+/// What works out where everything is in a frame.
+enum Stage {
+    Fixed,
+    Travel(Path),
+    Blend(Box<Blend>),
+}
+
+/// Slots for textures that a turn may use, from 2 on.
+const SLOTS: usize = 9;
 
 /// Times one frame on the GPU itself, and tells when the GPU is through with it.
 struct Clock {
@@ -138,6 +153,33 @@ impl Clock {
         };
         Ok(Self { span: query(D3D11_QUERY_TIMESTAMP_DISJOINT)?, from: query(D3D11_QUERY_TIMESTAMP)?, to: query(D3D11_QUERY_TIMESTAMP)?, open: Cell::new(false), ms: Cell::new(None) })
     }
+}
+
+#[cfg(not(test))]
+fn turn_code(t: Turn) -> &'static [u8] {
+    TURNS[t as usize]
+}
+
+#[cfg(not(test))]
+fn blend_code(entry: &str) -> &'static [u8] {
+    if entry == "vs_strokes" { include_bytes!(concat!(env!("OUT_DIR"), "/vs_strokes.cso")) } else { include_bytes!(concat!(env!("OUT_DIR"), "/strokes.cso")) }
+}
+
+/// With `FRESH=1` the tests compile the shaders as they are on disk now, without a build.
+#[cfg(test)]
+fn turn_code(t: Turn) -> Vec<u8> {
+    let more: &[&str] = match t {
+        Turn::Travel => &["travel"],
+        t if t as usize > Turn::Travel as usize => &["pictures", "blend"],
+        _ => &["pictures"],
+    };
+    tests::fresh(more, &format!("ps_{}", t.name())).unwrap_or_else(|| TURNS[t as usize].to_vec())
+}
+
+#[cfg(test)]
+fn blend_code(entry: &str) -> Vec<u8> {
+    let built: &[u8] = if entry == "vs_strokes" { include_bytes!(concat!(env!("OUT_DIR"), "/vs_strokes.cso")) } else { include_bytes!(concat!(env!("OUT_DIR"), "/strokes.cso")) };
+    tests::fresh(&["pictures", "blend"], entry).unwrap_or_else(|| built.to_vec())
 }
 
 /// A window's swap chain. Dropping it detaches it from the window.
@@ -288,20 +330,6 @@ impl Gfx {
             let (mut vs, mut over, mut cb, mut stage, mut smp, mut blend) = (None, None, None, None, None, None);
             dev.CreateVertexShader(include_bytes!(concat!(env!("OUT_DIR"), "/vs.cso")), None, Some(&mut vs))?;
             dev.CreatePixelShader(include_bytes!(concat!(env!("OUT_DIR"), "/overlay.cso")), None, Some(&mut over))?;
-            let turn = |code: &[u8]| {
-                let mut p = None;
-                dev.CreatePixelShader(code, None, Some(&mut p))?;
-                made(p)
-            };
-            let turns = [
-                turn(include_bytes!(concat!(env!("OUT_DIR"), "/melt.cso")))?,
-                turn(include_bytes!(concat!(env!("OUT_DIR"), "/bleed.cso")))?,
-                turn(include_bytes!(concat!(env!("OUT_DIR"), "/silk.cso")))?,
-                turn(include_bytes!(concat!(env!("OUT_DIR"), "/rings.cso")))?,
-                turn(include_bytes!(concat!(env!("OUT_DIR"), "/depth.cso")))?,
-                turn(include_bytes!(concat!(env!("OUT_DIR"), "/match.cso")))?,
-                turn(include_bytes!(concat!(env!("OUT_DIR"), "/travel.cso")))?,
-            ];
             let bd = D3D11_BUFFER_DESC {
                 ByteWidth: size_of::<Params>() as u32,
                 Usage: D3D11_USAGE_DEFAULT,
@@ -338,7 +366,6 @@ impl Gfx {
                 vs: made(vs)?,
                 cells: cells(&dev)?,
                 styles: Default::default(),
-                turns,
                 pairs: RefCell::new(vec![]),
                 ps_overlay: made(over)?,
                 cb: made(cb)?,
@@ -382,17 +409,61 @@ impl Gfx {
         let scene = m.scene.as_ref().filter(|_| turn == Turn::Travel);
         // On a screen of another shape the things may not have been found again.
         let turn = if turn == Turn::Travel && scene.is_none() { m.plain } else { turn };
-        let rest = match scene {
-            Some(s) => vec![self.cutout(&s.a)?, self.cutout(&s.b)?, self.picture(&s.a.back)?, self.picture(&s.b.back)?, desk],
-            None => vec![
-                desk,
-                self.fixed(m.w, m.h, DXGI_FORMAT_R16G16B16A16_UNORM, &[bytes(&m.arrive)])?,
-                self.fixed(m.w, m.h, DXGI_FORMAT_R16G16B16A16_UNORM, &[bytes(&m.relief)])?,
-                self.fixed(m.w, m.h, DXGI_FORMAT_R16G16B16A16_SNORM, &[bytes(&m.shift)])?,
-            ],
+        let grid = |v: &[u8], f| self.fixed(m.w, m.h, f, &[v]);
+        let maps = || -> Result<_> { Ok([grid(bytes(&m.arrive), DXGI_FORMAT_R16G16B16A16_UNORM)?, grid(bytes(&m.relief), DXGI_FORMAT_R16G16B16A16_UNORM)?]) };
+        let blend = &m.blend;
+        let mut rest: Vec<Option<ID3D11ShaderResourceView>> = vec![];
+        let mut strokes = None;
+        let stage = match (turn, scene) {
+            (_, Some(s)) => {
+                rest.extend([self.cutout(&s.a)?, self.cutout(&s.b)?, self.picture(&s.a.back)?, self.picture(&s.b.back)?, desk].map(Some));
+                Stage::Travel(s.path.clone())
+            }
+            (Turn::Flight | Turn::Shape | Turn::Glow | Turn::Grains, _) => {
+                rest.push(Some(desk));
+                rest.extend(maps()?.map(Some));
+                rest.resize(SLOTS, None);
+                if let Some(l) = blend.layers.as_ref().filter(|_| turn == Turn::Flight || turn == Turn::Shape && blend.shapes[0].kind != Kind::Line) {
+                    for (n, l) in l.iter().enumerate() {
+                        let near: Vec<[u8; 4]> = l.near.iter().zip(l.back.px.as_chunks::<4>().0).map(|(n, p)| [*n, p[3], 0, 255]).collect();
+                        rest[4 + n] = Some(self.picture(&l.back)?);
+                        if turn == Turn::Shape {
+                            // How deep inside it, from 0.5 height outside to as much inside.
+                            let d = crate::blend::depth(l);
+                            let px: Vec<u16> = d.v.iter().map(|v| ((v + 0.5).clamp(0.0, 1.0) * 65535.0).round() as u16).collect();
+                            rest[1 + n] = Some(self.fixed(d.w as u32, d.h as u32, DXGI_FORMAT_R16_UNORM, &[bytes(&px)])?);
+                        }
+                        rest[6 + n] = Some(self.mipped(l.back.w, l.back.h, DXGI_FORMAT_R8G8B8A8_UNORM, bytes(&near))?);
+                    }
+                }
+                if turn == Turn::Grains {
+                    rest[8] = Some(self.fixed(blend.grid[0], blend.grid[1], DXGI_FORMAT_R16G16B16A16_UNORM, &[bytes(&blend.moves)])?);
+                    let mut vs = None;
+                    unsafe { self.dev.CreateVertexShader(&blend_code("vs_strokes"), None, Some(&mut vs))? };
+                    strokes = Some((Program { ps: self.pixel(&blend_code("ps_strokes"))?, vs }, blend.grid[0] * blend.grid[1]));
+                }
+                Stage::Blend(Box::new(Blend { moves: vec![], layers: None, ..Blend::clone(blend) }))
+            }
+            _ => {
+                rest.push(Some(desk));
+                rest.extend(maps()?.map(Some));
+                rest.push(Some(grid(bytes(&m.shift), DXGI_FORMAT_R16G16B16A16_SNORM)?));
+                Stage::Fixed
+            }
         };
-        all.push(Pair { pics: *pics, size: (a.w, a.h), turn, a: self.picture(a)?, rest: rest.into_iter().map(Some).collect(), path: scene.map(|s| s.path.clone()) });
+        let layered = matches!(&stage, Stage::Blend(_)) && rest[4].is_some();
+        let stage = match stage {
+            Stage::Blend(b) => Stage::Blend(Box::new(Blend { near: layered, ..*b })),
+            s => s,
+        };
+        all.push(Pair { pics: *pics, size: (a.w, a.h), turn, a: self.picture(a)?, rest, stage, ps: self.pixel(&turn_code(turn))?, strokes });
         Ok(())
+    }
+
+    fn pixel(&self, code: &[u8]) -> Result<ID3D11PixelShader> {
+        let mut p = None;
+        unsafe { self.dev.CreatePixelShader(code, None, Some(&mut p))? };
+        made(p)
     }
 
     pub fn has(&self, pics: &Pics, size: (u32, u32)) -> bool {
@@ -710,6 +781,23 @@ impl Gfx {
         }
     }
 
+    /// Many small quads over what `pass` has just drawn, with everything still set as it left it.
+    fn strokes(&self, p: &Program, n: u32, moves: &Option<ID3D11ShaderResourceView>, blending: bool) {
+        unsafe {
+            let c = &self.ctx;
+            c.VSSetShader(p.vs.as_ref(), None);
+            c.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone()), Some(self.stage.clone())]));
+            c.VSSetShaderResources(10, Some(&[moves.clone()]));
+            c.PSSetShader(&p.ps, None);
+            c.OMSetBlendState(&self.blend, None, u32::MAX);
+            c.DrawInstanced(6, n, 0, 0);
+            if !blending {
+                c.OMSetBlendState(None, None, u32::MAX);
+            }
+            c.VSSetShaderResources(10, Some(&[None]));
+        }
+    }
+
     /// The fluid itself. `old` is a style on its way out and how much of it still shows.
     fn scene(&self, to: &ID3D11RenderTargetView, size: (u32, u32), paint: &Paint, old: Option<(&Paint, f32)>, l: &Look) {
         let one = |p: &Paint, alpha: f32| {
@@ -732,14 +820,21 @@ impl Gfx {
                 Some(pair) => {
                     unsafe {
                         self.ctx.PSSetShaderResources(2, Some(&pair.rest));
-                        if let Some(p) = &pair.path {
-                            let f = p.frame(l.pose, pair.size);
+                        let f = match &pair.stage {
+                            Stage::Fixed => None,
+                            Stage::Travel(p) => Some(p.frame(l.pose, pair.size)),
+                            Stage::Blend(b) => Some(travel::Frame::carrying(&b.frame(l.pose, pair.size))),
+                        };
+                        if let Some(f) = f {
                             self.ctx.UpdateSubresource(&self.stage, 0, None, &f as *const _ as _, 0, 0);
                             self.ctx.PSSetConstantBuffers(1, Some(&[Some(self.stage.clone())]));
                         }
                     }
-                    self.pass(to, size, (&self.vs, &self.turns[pair.turn as usize]), Some(&pair.a), params);
-                    unsafe { self.ctx.PSSetShaderResources(2, Some(&[const { None }; 5])) };
+                    self.pass(to, size, (&self.vs, &pair.ps), Some(&pair.a), params);
+                    if let Some((p, n)) = pair.strokes.as_ref().filter(|_| l.pose > 0.0 && l.pose < 1.0) {
+                        self.strokes(p, *n, &pair.rest[8], alpha < 1.0);
+                    }
+                    unsafe { self.ctx.PSSetShaderResources(2, Some(&[const { None }; SLOTS])) };
                 }
                 None => match self.program(p.style) {
                     Ok(s) => self.pass(to, size, (s.vs.as_ref().unwrap_or(&self.vs), &s.ps), None, params),
@@ -883,6 +978,27 @@ mod tests {
         g.shoot(&film, p, None, l, q);
         g.develop(&film, &rtv, l.alpha);
         g.read(&out, size).unwrap()
+    }
+
+    /// See `turn_code`.
+    pub fn fresh(files: &[&str], entry: &str) -> Option<Vec<u8>> {
+        use windows::Win32::Graphics::Direct3D::Fxc::*;
+        std::env::var_os("FRESH")?;
+        static DONE: std::sync::Mutex<Vec<(String, Vec<u8>)>> = std::sync::Mutex::new(vec![]);
+        let mut done = DONE.lock().unwrap();
+        if let Some((_, c)) = done.iter().find(|(n, _)| n == entry) {
+            return Some(c.clone());
+        }
+        let src = ["scene"].iter().chain(files).map(|f| std::fs::read_to_string(format!("src/{f}.hlsl")).unwrap()).collect::<String>();
+        let name = std::ffi::CString::new(entry).unwrap();
+        let (mut blob, mut err) = (None, None);
+        let bytes = |b: &ID3DBlob| unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec() };
+        let target = if entry.starts_with("vs") { s!("vs_5_0") } else { s!("ps_5_0") };
+        let r = unsafe { D3DCompile(src.as_ptr() as _, src.len(), None, None, None, PCSTR(name.as_ptr() as _), target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mut blob, Some(&mut err)) };
+        assert!(r.is_ok(), "{entry}: {}", String::from_utf8_lossy(&bytes(&err.unwrap())));
+        let code = bytes(&blob.unwrap());
+        done.push((entry.into(), code.clone()));
+        Some(code)
     }
 
     fn worst(a: &[u8], b: &[u8]) -> u8 {
@@ -1122,6 +1238,35 @@ mod tests {
     /// The first two and a half seconds of an unlock at 1080p and 60 fps, every frame as the app draws it: the average,
     /// and the highest average over 16 frames, which is what the budget looks at. The GPU slows its clock down between
     /// lone frames, up to five times, so these follow each other without a pause.
+    fn cost_of_an_unlock(g: &Gfx, film: &Film, desk: &ID3D11RenderTargetView, size: (u32, u32), p: &Paint, q: Quality) -> (f64, f64, usize) {
+        let mut e = unlocked(Daytime::Day, Daytime::Day);
+        let mut v = vec![];
+        for i in 0..166 {
+            // The first ones only wake the GPU up.
+            e.tick((i as f64 - 16.0).max(0.0) * 1000.0 / 60.0);
+            let view = e.view();
+            film.holds.set(None);
+            g.start();
+            match view.overlay {
+                Some(l) => {
+                    g.shoot(film, p, None, &l, q);
+                    g.develop(film, desk, l.alpha);
+                }
+                None => g.scene(desk, size, p, None, &view.desktop),
+            }
+            g.stop();
+            while g.busy() {
+                std::hint::spin_loop();
+            }
+            if i >= 16 {
+                v.extend(g.cost());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        (mean(&v), v.windows(16).map(mean).fold(0.0, f64::max), v.len())
+    }
+
     #[test]
     #[ignore = "measures, about 10 s"]
     fn cost_of_styles() {
@@ -1130,33 +1275,8 @@ mod tests {
         let (_t, desk) = g.texture(size.0, size.1, 1).unwrap();
         let film = g.film(size.0, size.1).unwrap();
         for s in styles() {
-            let mut e = unlocked(Daytime::Day, Daytime::Day);
-            let mut v = vec![];
-            for i in 0..166 {
-                // The first ones only wake the GPU up.
-                e.tick((i as f64 - 16.0).max(0.0) * 1000.0 / 60.0);
-                let view = e.view();
-                film.holds.set(None);
-                g.start();
-                match view.overlay {
-                    Some(l) => {
-                        g.shoot(&film, &own(s), None, &l, Quality::FULL);
-                        g.develop(&film, &desk, l.alpha);
-                    }
-                    None => g.scene(&desk, size, &own(s), None, &view.desktop),
-                }
-                g.stop();
-                while g.busy() {
-                    std::hint::spin_loop();
-                }
-                if i >= 16 {
-                    v.extend(g.cost());
-                }
-            }
-            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
-            let top = v.windows(16).map(mean).fold(0.0, f64::max);
-            println!("\n{:<9} {:5.2} ms on average, {top:5.2} at most over 16 frames ({} frames)", s.name(), mean(&v), v.len());
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            let (mean, top, n) = cost_of_an_unlock(&g, &film, &desk, size, &own(s), Quality::FULL);
+            println!("\n{:<9} {mean:5.2} ms on average, {top:5.2} at most over 16 frames ({n} frames)", s.name());
         }
     }
 
@@ -1246,6 +1366,7 @@ mod tests {
         let size = (320, 180);
         let (a, b, mut m) = two(size);
         load(&g, &a, &b, &mut m);
+        let mut bad = vec![];
         for t in Turn::ALL {
             let mut e = unlocked(Daytime::Any, Daytime::Any);
             let (mut last, mut d) = (vec![], vec![]);
@@ -1260,7 +1381,64 @@ mod tests {
             let top = d.iter().cloned().fold(0.0, f64::max);
             let jerk = d.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
             println!("{t:?}: fastest frame {top:.2} of 255, largest change between frames {jerk:.2}");
-            assert!(jerk < 0.35 * top, "{t:?}: {:.2?}", &d[20..90]);
+            if jerk >= 0.35 * top {
+                bad.push(format!("{t:?}: {:.2?}", &d[20..90]));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Lock and unlock again at any moment: what is on the screen goes on from where it was, and the ends stay exact.
+    #[test]
+    fn pictures_can_be_interrupted_at_any_moment() {
+        let g = gfx();
+        let size = (320, 180);
+        let (a, b, mut m) = two(size);
+        load(&g, &a, &b, &mut m);
+        let ends = Turn::ALL.map(|t| g.capture(size, &pictures(t), &Look { pose: 0.0, ..Look::lock(Daytime::Any) }).unwrap());
+        assert!(ends.iter().all(|e| *e == a.px));
+        for t in Turn::ALL {
+            for stop in [420, 560, 700, 840, 1000, 1300, 1900] {
+                let mut e = unlocked(Daytime::Any, Daytime::Any);
+                run(&mut e, 0, stop);
+                let before = e.view().desktop;
+                e.on(Event::Lock, stop as f64 + 8.0);
+                e.on(Event::Unlock, stop as f64 + 16.0);
+                e.tick(stop as f64 + 16.0);
+                let after = e.view();
+                // Either the same picture goes on, or it starts over under a lock picture that hides the change.
+                let l = after.overlay.unwrap_or(after.desktop);
+                let whole = g.capture(size, &pictures(t), &l).unwrap();
+                if l.pose > 0.0 {
+                    let d = difference(&whole, &g.capture(size, &pictures(t), &before).unwrap());
+                    assert!(d < 12.0, "{t:?} at {stop} ms: {d:.1}");
+                } else {
+                    assert!(whole == a.px, "{t:?} at {stop} ms");
+                }
+                run(&mut e, stop + 16, stop + 20_000);
+                assert!(g.capture(size, &pictures(t), &e.view().desktop).unwrap() == b.px, "{t:?}: the end after {stop} ms");
+            }
+        }
+    }
+
+    /// Wide, tall and tiny screens: exact ends, and in between no black or torn frame.
+    #[test]
+    fn pictures_fit_any_screen() {
+        let g = gfx();
+        for size in [(860, 360), (270, 480), (400, 300), (96, 64), (513, 287)] {
+            let (a, b, mut m) = two(size);
+            g.keep(&[]);
+            load(&g, &a, &b, &mut m);
+            let light = |px: &[u8]| px.iter().map(|v| *v as f64).sum::<f64>() / px.len() as f64;
+            let (la, lb) = (light(&a.px), light(&b.px));
+            for t in Turn::ALL {
+                let shot = |pose: f32| g.capture(size, &pictures(t), &Look { pose, energy: 4.0 * pose * (1.0 - pose), ..Look::lock(Daytime::Any) }).unwrap();
+                assert!(shot(0.0) == a.px && shot(1.0) == b.px, "{t:?} {size:?}");
+                for pose in [0.25, 0.5, 0.75] {
+                    let l = light(&shot(pose));
+                    assert!(l > la.min(lb) * 0.55 && l < la.max(lb) * 1.25, "{t:?} {size:?} at {pose}: {l:.0} between {la:.0} and {lb:.0}");
+                }
+            }
         }
     }
 
@@ -1272,18 +1450,12 @@ mod tests {
         let (a, b, mut m) = two(size);
         load(&g, &a, &b, &mut m);
         let (_t, desk) = g.texture(size.0, size.1, 1).unwrap();
-        timed(&g, 15, || g.scene(&desk, size, &own(Style::Ink), None, &Look::lock(Daytime::Day)));
+        let film = g.film(size.0, size.1).unwrap();
         for t in Turn::ALL {
-            let mut e = unlocked(Daytime::Any, Daytime::Any);
-            let (mut at, mut line) = (0, String::new());
-            for ms in [700, 900, 1100, 1400] {
-                run(&mut e, at, ms);
-                at = ms;
-                let l = e.view().desktop;
-                let (mid, top) = timed(&g, 10, || g.scene(&desk, size, &pictures(t), None, &l));
-                line += &format!("  {mid:5.2} ({top:5.2})");
+            for (how, q) in [("full", Quality::FULL), ("Gentle", Quality { scale: 0.6, light: true, exact: false })] {
+                let (mean, top, _) = cost_of_an_unlock(&g, &film, &desk, size, &pictures(t), q);
+                println!("{:<7}{how:<7}{mean:5.2} ms on average, {top:5.2} at most over 16 frames", t.name());
             }
-            println!("{:<6} ms at 350, 550, 750, 1050 ms, worst in brackets:{line}", t.name());
         }
     }
 
@@ -1553,6 +1725,50 @@ mod tests {
             println!();
             let name = names.split(';').nth(n).filter(|s| !s.is_empty()).map_or(format!("pair{n}"), |s| s.to_string());
             crate::palette::save_png(&out.join(format!("{name}.png")), (sw * cols) as u32, (sh * rows) as u32, &sheet).unwrap();
+        }
+    }
+
+    /// Every turn on many pairs, as small frames for `tools\\blend_sheet.py`: `PAIRS=name|a|b;..`, `TURNS=a,b`, `AT=ms,ms`,
+    /// `SHEETS=dir`, `SIZE=w`. With `FRESH=1` the shaders on disk are used.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn blend_sheets() {
+        let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
+        let g = gfx();
+        let w: u32 = env("SIZE", "960").parse().unwrap();
+        let size = (w, w * 9 / 16);
+        let out = std::path::PathBuf::from(env("SHEETS", "out/blend/raw"));
+        std::fs::create_dir_all(&out).unwrap();
+        let (keep, rtv) = g.texture(size.0, size.1, 1).unwrap();
+        let film = g.film(size.0, size.1).unwrap();
+        let turns = env("TURNS", "");
+        for pair in env("PAIRS", "").split(';') {
+            let v: Vec<&str> = pair.split('|').collect();
+            let read = |p: &str| crate::pair::load(std::path::Path::new(p), size, (0.5, 0.5)).unwrap();
+            let (a, b) = (read(v[1]), read(v[2]));
+            let t = std::time::Instant::now();
+            let m = crate::pair::maps(&a, &b);
+            let plain = t.elapsed().as_millis();
+            let mut m = m.with(travel::scene(&a, &b, &[]));
+            println!("{}: {plain} ms, with things {} ms\n  {}\n  {:.2?}\n  {:.2?} fit {:.2} lamps {:.2?}", v[0], t.elapsed().as_millis(), m.told(None), m.traits, m.blend.shapes, m.blend.fit, m.blend.lamps);
+            let best = m.turn;
+            g.keep(&[]);
+            load(&g, &a, &b, &mut m);
+            std::fs::write(out.join(format!("{}.txt", v[0])), format!("{}\n{}", best.name(), m.why.text())).unwrap();
+            for turn in Turn::ALL.into_iter().filter(|t| turns.is_empty() || turns.split(',').any(|n| n == t.name())) {
+                let (mut e, mut raw, mut at) = (unlocked(Daytime::Any, Daytime::Any), vec![], 0);
+                let paint = pictures(turn);
+                for ms in env("AT", "340,560,680,800,900,1000,1120,1280,1500,1900,5500").split(',').map(|m| m.parse::<u32>().unwrap()) {
+                    run(&mut e, at, ms);
+                    at = ms;
+                    let v = e.view();
+                    let l = Look { alpha: 1.0, ..v.overlay.unwrap_or(v.desktop) };
+                    g.shoot(&film, &paint, None, &l, Quality::FULL);
+                    g.develop(&film, &rtv, 1.0);
+                    raw.extend(g.read(&keep, size).unwrap());
+                }
+                std::fs::write(out.join(format!("{}-{}.raw", v[0], turn.name())), raw).unwrap();
+            }
         }
     }
 

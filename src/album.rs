@@ -1,5 +1,6 @@
 //! The user's own pictures on this PC: copies in our own folder, no bigger than the screens need, and what was worked
 //! out for the pair in use, ready to go to the GPU without decoding or thinking. No GPU here.
+use crate::blend::{Blend, Why};
 use crate::pair::{self, Img, Maps, Pic, Pics, Turn};
 use crate::palette::save_png;
 use crate::travel::{self, Scene};
@@ -15,7 +16,7 @@ const MOST_PIXELS: u64 = 210_000_000;
 /// How far a picture may stick out over the screens on its long side, in screens.
 const LONGEST: u32 = 3;
 /// Goes up when anything in the file changes, and `name` with it.
-const MAGIC: &[u8; 8] = b"SeguePr3";
+const MAGIC: &[u8; 8] = b"SeguePr4";
 
 pub fn dir() -> PathBuf {
     log::dir().join("pictures")
@@ -94,10 +95,10 @@ pub struct Ready {
 }
 
 /// The turn is not in the name: it changes nothing in here. Files of Segue 0.1.2 and before have no number, those of
-/// 0.1.3 a `2`. They are never taken for ready, and `tidy` removes them.
+/// 0.1.3 a `2`, those of 0.1.4 a `3`. They are never taken for ready, and `tidy` removes them.
 fn name(p: &Pics) -> String {
     let marks: Vec<String> = p.marks.iter().flatten().map(|m| m.map(|v| v.to_string()).join("_")).collect();
-    format!("ready-3-{}-{}-{}-", marks.join("+"), p.a.text(), p.b.text())
+    format!("ready-4-{}-{}-{}-", marks.join("+"), p.a.text(), p.b.text())
 }
 
 /// The user's marks as x and y in A and in B, 0..1 of what a screen of this size shows. Those outside it are left out.
@@ -143,12 +144,13 @@ fn raw_mut<T: Copy>(v: &mut [T]) -> &mut [u8] {
 fn write(to: &Path, r: &Ready) -> std::io::Result<()> {
     let tmp = to.with_extension(format!("{}.tmp", std::process::id()));
     let m = &r.maps;
-    let head = [r.a.w, r.a.h, m.w, m.h, m.alike.to_bits(), m.turn as u32, m.plain as u32, m.scene.is_some() as u32];
+    let blend = m.blend.write();
+    let head = [r.a.w, r.a.h, m.w, m.h, m.alike.to_bits(), m.turn as u32, m.plain as u32, m.scene.is_some() as u32, m.why as u32, blend.len() as u32];
     let write = || {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(MAGIC)?;
         let scene = m.scene.as_ref().map(|s| s.write()).unwrap_or_default();
-        [raw(&head), &r.a.px, &r.b.px, raw(&m.arrive), raw(&m.relief), raw(&m.shift), &scene].iter().try_for_each(|b| f.write_all(b))
+        [raw(&head), &r.a.px, &r.b.px, raw(&m.arrive), raw(&m.relief), raw(&m.shift), &blend, &scene].iter().try_for_each(|b| f.write_all(b))
     };
     let done = write().and_then(|_| std::fs::rename(&tmp, to));
     if done.is_err() {
@@ -160,19 +162,19 @@ fn write(to: &Path, r: &Ready) -> std::io::Result<()> {
 /// `want`: also read what Travel needs, for a pair with this turn. It is big, and nothing else uses it.
 fn parse(f: &mut std::fs::File, size: (u32, u32), want: Option<Option<Turn>>) -> std::io::Result<Ready> {
     let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
-    let (mut magic, mut head) = ([0u8; 8], [0u32; 8]);
+    let (mut magic, mut head) = ([0u8; 8], [0u32; 10]);
     f.read_exact(&mut magic)?;
     f.read_exact(raw_mut(&mut head))?;
-    let [w, h, mw, mh, alike, best, plain, more] = head;
+    let [w, h, mw, mh, alike, best, plain, more, why, extra] = head;
     let turn = |n: u32| Turn::ALL.get(n as usize).copied().ok_or_else(bad);
     let (px, spots) = (w as u64 * h as u64 * 4, mw as u64 * mh as u64);
     // Checked against the file before anything is set aside for it.
     if &magic != MAGIC || (w, h) != size || spots == 0 || spots > 1 << 20 || !f32::from_bits(alike).is_finite() {
         return Err(bad());
     }
-    let (all, plain_part) = (f.metadata()?.len(), 40 + 2 * px + 24 * spots);
+    let (all, plain_part) = (f.metadata()?.len(), 48 + 2 * px + 24 * spots + extra as u64);
     // The cut-outs are at most four channels of both, the backgrounds a quarter of both.
-    if all < plain_part || (more == 0) != (all == plain_part) || all > plain_part + 3 * px + (1 << 16) {
+    if extra as u64 > 3 * px + (1 << 20) || all < plain_part || (more == 0) != (all == plain_part) || all > plain_part + 3 * px + (1 << 16) {
         return Err(bad());
     }
     let mut picture = || {
@@ -184,6 +186,9 @@ fn parse(f: &mut std::fs::File, size: (u32, u32), want: Option<Option<Turn>>) ->
     f.read_exact(raw_mut(&mut arrive))?;
     f.read_exact(raw_mut(&mut relief))?;
     f.read_exact(raw_mut(&mut shift))?;
+    let mut v = vec![0u8; extra as usize];
+    f.read_exact(&mut v)?;
+    let blend = Blend::read(&v).filter(|(_, rest)| rest.is_empty()).ok_or_else(bad)?.0;
     let wanted = want.is_none_or(|t| t == Some(Turn::Travel) || t.is_none() && best == Turn::Travel as u32);
     let scene = if more > 0 && wanted {
         let mut v = vec![];
@@ -192,7 +197,7 @@ fn parse(f: &mut std::fs::File, size: (u32, u32), want: Option<Option<Turn>>) ->
     } else {
         None
     };
-    Ok(Ready { a, b, maps: Maps { w: mw, h: mh, arrive, relief, shift, alike: f32::from_bits(alike), turn: turn(best)?, plain: turn(plain)?, scene } })
+    Ok(Ready { a, b, maps: Maps { w: mw, h: mh, arrive, relief, shift, alike: f32::from_bits(alike), turn: turn(best)?, plain: turn(plain)?, why: Why::ALL.get(why as usize).copied().ok_or_else(bad)?, traits: Default::default(), lines: Default::default(), blend: Box::new(blend), scene } })
 }
 
 /// What was worked out before. A file that makes no sense is thrown away, so it gets worked out again.
@@ -266,7 +271,7 @@ pub fn work(args: &[String]) -> Result<()> {
         let size = s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).filter(|s: &(u32, u32)| s.0 > 0 && s.1 > 0).ok_or(E_INVALIDARG)?;
         let t = win::now_ms();
         let r = prepare(&p, size)?;
-        log!("pictures: ready for {s} in {:.0} ms, alike {:.2}, trust {:.2}, {}", win::now_ms() - t, r.maps.alike, r.maps.scene.as_ref().map_or(0.0, |s| s.trust), r.maps.play(p.turn).name());
+        log!("pictures: ready for {s} in {:.0} ms, alike {:.2}, trust {:.2}, {}", win::now_ms() - t, r.maps.alike, r.maps.scene.as_ref().map_or(0.0, |s| s.trust), r.maps.told(p.turn));
     }
     Ok(())
 }

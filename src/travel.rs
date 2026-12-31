@@ -1,6 +1,7 @@
 //! Travel: the things in picture A move to where they are in picture B, as if one camera moved through one place.
 //! Worked out once, on the processor: what is in each picture, what lies behind it, and which thing is which.
 //! Then, for every frame, only where each of them is. No GPU here.
+use crate::blend::{layer, main_thing, Found, Layer};
 use crate::discs::{self, Disc};
 use crate::pair::{Img, Map};
 use crate::things::{self, Grid};
@@ -81,6 +82,10 @@ pub struct Scene {
     pub ties: Vec<[u32; 2]>,
     /// The user made some of the pairs.
     pub marked: bool,
+    /// The main thing of each picture, with or without a partner, for the transitions from `Turn::Flight` on. Not kept
+    /// with the rest: `Maps::with` takes it.
+    pub main: [Option<Found>; 2],
+    pub layers: Option<Box<[Layer; 2]>>,
 }
 
 /// From here on Auto may choose it.
@@ -143,6 +148,17 @@ pub struct Frame {
     pub veil: [f32; 4],
     /// How many actors, how far they are, shape and height of the pictures.
     pub rest: [f32; 4],
+}
+
+impl Frame {
+    /// The same buffer on the GPU also takes smaller things.
+    pub fn carrying<T: Copy>(v: &T) -> Self {
+        const { assert!(size_of::<T>() <= size_of::<Self>() && align_of::<T>() <= align_of::<Self>()) };
+        let mut f = Self::default();
+        // Both are plain numbers without gaps.
+        unsafe { std::ptr::copy_nonoverlapping(v as *const T as *const u8, &mut f as *mut Self as *mut u8, size_of::<T>()) };
+        f
+    }
 }
 
 fn ease(x: f32) -> f32 {
@@ -634,22 +650,22 @@ fn gain(k: &Actor, (pa, a): (&Img, &Side), (pb, b): (&Img, &Side)) -> [f32; 3] {
     std::array::from_fn(|c| ((s[1][c] / s[1][3] + 1e-4) / (s[0][c] / s[0][3] + 1e-4)).clamp(0.2, 5.0))
 }
 
-fn little(v: &[f32]) -> impl Iterator<Item = u8> + '_ {
+pub fn little(v: &[f32]) -> impl Iterator<Item = u8> + '_ {
     v.iter().flat_map(|v| v.to_le_bytes())
 }
 
 /// Numbers from a file, one after the other.
-struct Numbers<'a>(&'a [u8]);
+pub struct Numbers<'a>(pub &'a [u8]);
 
 impl Numbers<'_> {
-    fn next(&mut self) -> Option<f32> {
+    pub fn next(&mut self) -> Option<f32> {
         let (v, rest) = self.0.split_first_chunk::<4>()?;
         self.0 = rest;
         // Nothing but plain numbers may get to the shaders.
         Some(f32::from_le_bytes(*v)).filter(|v| v.is_finite())
     }
 
-    fn all<const N: usize>(&mut self) -> Option<[f32; N]> {
+    pub fn all<const N: usize>(&mut self) -> Option<[f32; N]> {
         let mut v = [0.0; N];
         for x in &mut v {
             *x = self.next()?;
@@ -657,7 +673,7 @@ impl Numbers<'_> {
         Some(v)
     }
 
-    fn count(&mut self, most: usize) -> Option<usize> {
+    pub fn count(&mut self, most: usize) -> Option<usize> {
         self.next().filter(|v| *v >= 0.0 && *v <= most as f32 && v.fract() == 0.0).map(|v| v as usize)
     }
 }
@@ -731,7 +747,7 @@ impl Scene {
                 pixels = rest;
             }
         }
-        pixels.is_empty().then_some(Self { a, b, path: Path { cast, camera, far, veil: (night > 0.0).then_some([one, two]), unlike }, trust, found: [fa, fb], ties, marked: marked > 0.0 })
+        pixels.is_empty().then_some(Self { a, b, path: Path { cast, camera, far, veil: (night > 0.0).then_some([one, two]), unlike }, trust, found: [fa, fb], ties, marked: marked > 0.0, main: [None; 2], layers: None })
     }
 }
 
@@ -1076,6 +1092,7 @@ pub fn scene(pa: &Img, pb: &Img, marks: &[[f32; 4]]) -> Scene {
         pairs.clear();
     }
     let ties = pairs.iter().map(|p| [p.0 as u32, p.1 as u32]).collect();
+    let (first, layers) = layers([(pa, &a), (pb, &b)]);
     let most = if pairs.is_empty() { f32::INFINITY } else { pairs.iter().map(|p| a.things[p.0].r.max(b.things[p.1].r)).fold(0.0, f32::max) };
     let (keep_a, keep_b): (Vec<usize>, Vec<usize>) = pairs.iter().map(|p| (p.0, p.1)).unzip();
     a.settle(&keep_a, most);
@@ -1134,7 +1151,24 @@ pub fn scene(pa: &Img, pb: &Img, marks: &[[f32; 4]]) -> Scene {
     // The nearest first, as the pictures have it.
     let depth = |k: &Actor| if k.a != NONE { k.a * 2 } else { k.b * 2 + 1 };
     cast.sort_by_key(depth);
-    Scene { a, b, path: Path { cast, ..main }, trust, found, ties, marked: !fixed.is_empty() }
+    Scene { a, b, path: Path { cast, ..main }, trust, found, ties, marked: !fixed.is_empty(), main: first, layers }
+}
+
+/// The main thing in each picture, and both pictures taken apart there if both have one.
+fn layers(all: [(&Img, &Side); 2]) -> ([Option<Found>; 2], Option<Box<[Layer; 2]>>) {
+    let main = all.map(|(_, s)| main_thing(&s.things.iter().copied().zip(s.sure.iter().copied()).collect::<Vec<_>>()));
+    let found = main.map(|m| m.map(|m| m.1));
+    let [Some((na, _)), Some((nb, _))] = main else { return (found, None) };
+    let one = |(i, s): (&Img, &Side), n: usize| {
+        let cut: Vec<[u8; 4]> = s.cut.iter().map(|c| [c[n], 0, 0, 0]).collect();
+        layer(cut.iter().map(|c| c[0]), i.w, behind(i, &cut, &s.things[n..=n]))
+    };
+    let both = std::thread::scope(|s| {
+        let first = s.spawn(|| one(all[0], na));
+        let second = one(all[1], nb);
+        first.join().ok().map(|f| Box::new([f, second]))
+    });
+    (found, both)
 }
 
 /// How unlike two backgrounds are where both are seen, 0..1.

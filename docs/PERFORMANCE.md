@@ -15,7 +15,7 @@ Average over a whole unlock at full quality, middle of three runs. Runs differ b
 | Paper | 3.8 | Stars | 3.0 |
 | Chrome | 2.9 | Dots | 2.3 |
 
-Your own pictures: 1.0 to 3.3 ms per frame, 12 ms for the worst single frame.
+Your own pictures (0.1.5): 3.3 to 7.0 ms per frame in the busiest quarter of a second of an unlock, depending on the transition, and 2.3 to 3.4 ms with Gentle on. Travel costs the most. The numbers swing with the clock of the graphics chip: the same transition can take half as long again a minute later.
 
 On battery the same work takes about twice as long. Measured on an earlier build with a sharp picture filling the screen: ribbons 7.6 ms, ink 6.3 ms, blobs 4.4 ms, and 3.3, 2.6 and 2.0 ms with Gentle on. A lightly blurred frame is the most expensive: up to 13.9 ms, or 7.4 ms with Gentle on.
 

@@ -223,7 +223,7 @@ pub fn ground(i: usize) -> R {
 
 pub const GENTLES: [&str; 3] = ["Auto", "On", "Off"];
 pub const SLOTS: [&str; 2] = ["Lock screen", "Desktop"];
-pub const TURNS: [&str; 8] = ["Auto", "Melt", "Ink", "Silk", "Ripple", "Depth", "Match", "Travel"];
+pub const TURNS: [&str; 12] = ["Auto", "Melt", "Ink", "Silk", "Ripple", "Depth", "Match", "Travel", "Flight", "Shape", "Glow", "Strokes"];
 const COLORS: [&str; 4] = ["Background", "Colour 1", "Colour 2", "Colour 3"];
 
 pub fn turn_word(t: Turn) -> &'static str {
@@ -233,7 +233,7 @@ pub fn turn_word(t: Turn) -> &'static str {
 /// With the user's own pictures there are no colours to choose and nothing that reacts.
 pub fn headings(mine: bool) -> Vec<(&'static str, f32, f32)> {
     let mut v = vec![("Presets", 20.0, 500.0), ("When I unlock", 20.0, 648.0), ("Style", SIDE, 4.0), ("General", SIDE, 490.0)];
-    v.extend_from_slice(if mine { &[("Pictures", SIDE, 140.0), ("Motion", SIDE, 364.0)] } else { &[("Colours", SIDE, 140.0), ("Motion", SIDE, 238.0), ("React to", SIDE, 364.0)] });
+    v.extend_from_slice(if mine { &[("Pictures", SIDE, 140.0), ("Motion", SIDE, 376.0)] } else { &[("Colours", SIDE, 140.0), ("Motion", SIDE, 238.0), ("React to", SIDE, 364.0)] });
     v
 }
 
@@ -241,25 +241,31 @@ pub fn headings(mine: bool) -> Vec<(&'static str, f32, f32)> {
 pub const REMARK: R = R::new(SIDE + 82.0, 140.0, SIDE_W - 82.0, 20.0);
 
 const fn motion(mine: bool) -> f32 {
-    if mine { 392.0 } else { 266.0 }
+    if mine { 402.0 } else { 266.0 }
 }
+/// The transitions take a line more than the colours, so these two move closer together.
+const fn motion_row(mine: bool) -> f32 {
+    if mine { 37.0 } else { ROW }
+}
+/// What is said below the preview, on the right.
+pub const NOTE: R = R::new(500.0, 446.0, 288.0, 36.0);
 
 const ROW: f32 = 41.0;
 /// Cards behind the settings, and the lines that part their rows.
 const UNLOCK: R = R::new(20.0, 676.0, 768.0, 58.0);
 pub const GENTLE: R = R::new(SIDE, 518.0 + 3.0 * ROW, SIDE_W, 58.0);
 pub fn cards(mine: bool) -> Vec<R> {
-    let mut v = vec![UNLOCK, R::new(SIDE, 392.0, SIDE_W, 2.0 * ROW), R::new(SIDE, 518.0, SIDE_W, 3.0 * ROW + GENTLE.h)];
-    v.extend(if mine { vec![R::new(SIDE, 168.0, SIDE_W, 184.0)] } else { vec![R::new(SIDE, 168.0, SIDE_W, 54.0), R::new(SIDE, 266.0, SIDE_W, 2.0 * ROW)] });
+    let mut v = vec![UNLOCK, R::new(SIDE, 518.0, SIDE_W, 3.0 * ROW + GENTLE.h)];
+    v.extend(if mine { vec![R::new(SIDE, 168.0, SIDE_W, 196.0), R::new(SIDE, motion(true), SIDE_W, 2.0 * motion_row(true))] } else { vec![R::new(SIDE, 392.0, SIDE_W, 2.0 * ROW), R::new(SIDE, 168.0, SIDE_W, 54.0), R::new(SIDE, 266.0, SIDE_W, 2.0 * ROW)] });
     v
 }
 
 pub fn lines(mine: bool) -> Vec<R> {
     let across = |y| R::new(SIDE, y, SIDE_W, 1.0);
-    let mut v = vec![R::new(UNLOCK.x + UNLOCK.w / 2.0, UNLOCK.y, 1.0, UNLOCK.h), across(392.0 + ROW)];
+    let mut v = vec![R::new(UNLOCK.x + UNLOCK.w / 2.0, UNLOCK.y, 1.0, UNLOCK.h), across(motion(mine) + motion_row(mine))];
     v.extend((1..4).map(|i| across(518.0 + i as f32 * ROW)));
     if !mine {
-        v.extend([R::new(SIDE + 50.0, 185.0, 1.0, 20.0), across(266.0 + ROW), R::new(SIDE + SIDE_W / 2.0, 392.0, 1.0, 2.0 * ROW)]);
+        v.extend([R::new(SIDE + 50.0, 185.0, 1.0, 20.0), across(392.0 + ROW), R::new(SIDE + SIDE_W / 2.0, 392.0, 1.0, 2.0 * ROW)]);
     }
     v
 }
@@ -284,6 +290,10 @@ pub fn note(id: Id) -> Option<&'static str> {
         Id::Turn(0) => Some("Picks the one that suits the two pictures"),
         Id::Turn(6) => Some("Moves shapes both pictures have in common. For two pictures of the same scene"),
         Id::Turn(7) => Some("Moves the things both pictures show to their new places, as if a camera moved. For a new view of the same things"),
+        Id::Turn(8) => Some("Flies through the first picture into the second"),
+        Id::Turn(9) => Some("The main shape of one picture becomes that of the other"),
+        Id::Turn(10) => Some("The first picture sinks into its glow, and that lights up the second"),
+        Id::Turn(11) => Some("The first picture breaks into brush strokes that settle as the second"),
         Id::Tie => Some("Shows which thing in one picture is which in the other, and lets you change it"),
         Id::Ground(_) => Some("Arrow keys move the pointer, Enter picks the spot. Then do the same in the other picture"),
         Id::Spot(_) => Some("Press, then press the same thing in the other picture"),
@@ -389,11 +399,11 @@ pub fn items(m: &Model) -> Vec<Item> {
         }
         for i in 0..2 {
             let pos = m.set.pair.map_or(50, |p| [p.a, p.b][i].pos);
-            add(Id::Pos(i), R::new(slot(i).x - 6.0, 282.0, TILE.0 + 12.0, 22.0), Kind::Slider(pos, 0, 100), &format!("Position of the {} picture", ["lock screen", "desktop"][i]), m.set.pair.is_some() && m.room[i]);
+            add(Id::Pos(i), R::new(slot(i).x - 6.0, 276.0, TILE.0 + 12.0, 22.0), Kind::Slider(pos, 0, 100), &format!("Position of the {} picture", ["lock screen", "desktop"][i]), m.set.pair.is_some() && m.room[i]);
         }
         let now = m.set.pair.map(|p| p.turn.map_or(0, |t| t as usize + 1));
         for (i, n) in TURNS.into_iter().enumerate() {
-            add(Id::Turn(i), R::new(SIDE + 13.0 + i as f32 * 42.0, 310.0, 42.0, 32.0), Kind::Choice(now == Some(i)), n, now.is_some());
+            add(Id::Turn(i), R::new(SIDE + 13.0 + (i % 6) as f32 * 56.0, 302.0 + (i / 6) as f32 * 27.0, 56.0, 27.0), Kind::Choice(now == Some(i)), n, now.is_some());
         }
     }
     let colors = m.set.paint().colors;
@@ -413,7 +423,7 @@ pub fn items(m: &Model) -> Vec<Item> {
         add(Id::Own, R::new(1126.0, 179.0, 32.0, 32.0), Kind::Icon('\u{E7A7}'), "Back to the style's own colours", m.set.colors.is_some());
     }
 
-    let slider = |i: f32| R::new(SIDE + 88.0, motion(mine) + i * ROW, 208.0, ROW);
+    let slider = |i: f32| R::new(SIDE + 88.0, motion(mine) + i * motion_row(mine), 208.0, motion_row(mine));
     add(Id::Speed, slider(0.0), Kind::Slider(m.set.speed, *SPEED.start(), *SPEED.end()), "Speed", true);
     add(Id::Power, slider(1.0), Kind::Slider(m.set.power, *POWER.start(), *POWER.end()), "Intensity", true);
 
@@ -591,6 +601,9 @@ mod tests {
                     assert!(on_tile || !overlap(&a.r, &b.r), "{a:?} {b:?}");
                 }
                 assert_eq!(hit(&plain, a.r.x + 2.0, a.r.y + 2.0, None, None), Some(a.id));
+            }
+            for r in [NOTE, REMARK] {
+                assert!(plain.iter().all(|a| !overlap(&a.r, &r)), "{r:?} is free");
             }
             let card = cards(set.mine);
             for r in plain.iter().filter(|i| i.r.x >= SIDE - 1.0 && !matches!(i.id, Id::Look | Id::Library | Id::Mine | Id::Restore | Id::About)).map(|i| i.r) {

@@ -3,6 +3,7 @@
 mod about;
 mod album;
 mod app;
+mod blend;
 mod budget;
 mod canvas;
 mod controls;

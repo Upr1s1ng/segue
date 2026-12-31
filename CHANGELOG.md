@@ -2,6 +2,16 @@
 
 Newest first.
 
+## 0.1.5
+
+- Four new transitions for your own two pictures, for pairs that have nothing in common: Flight flies through the first picture into the second, Shape turns the main shape of one into that of the other, Glow lets the first sink into its light and lights up the second with it, and Strokes breaks the first into brush strokes that settle as the second
+- In the older transitions the two pictures now share light and colour where they meet, so there is no hard edge between them
+- Auto looks at what is really in your pictures, and Settings says in one sentence why it chose what it plays
+- Point at a transition in Settings to see it play on your own pictures. Nothing changes until you press it
+- Travel no longer just blurs from one picture to the other if it finds nothing to move: another transition plays instead
+- Fixed: Depth did not end exactly on your desktop picture on very wide screens
+- Your pictures are prepared again once after this update
+
 ## 0.1.4
 
 - Travel finds things in ordinary photos much better: cars, animals and people come out whole, also where the edge of the picture cuts them off. A small AI model does that on your PC, only while your pictures are being prepared. Nothing is uploaded
