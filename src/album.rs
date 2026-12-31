@@ -268,8 +268,8 @@ mod tests {
         let _one = alone();
         let (red, blue) = ([200, 30, 30], [30, 60, 200]);
         let get = |n: &str| cut(pic(import(&sample(n), &[SCREEN]).unwrap_or_else(|e| panic!("{n}: {e}")).id, 50), SCREEN).unwrap();
-        // Windows reads WebP through an extension that Windows Server lacks.
-        if import(&sample("plain.webp"), &[SCREEN]).is_err_and(|e| e.code().0 as u32 == 0x8898_2F50) {
+        // Windows reads WebP through an extension. On Windows Server it is missing or does not start.
+        if import(&sample("plain.webp"), &[SCREEN]).is_err_and(|e| [0x8898_2F50, 0x8898_2F8B].contains(&(e.code().0 as u32))) {
             println!("SKIPPED: this Windows cannot read WebP");
         } else {
             let i = get("plain.webp");

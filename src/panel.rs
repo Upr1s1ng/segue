@@ -3402,7 +3402,7 @@ mod tests {
             assert!(p.info.is_some() && !p.mark.is_on());
             click(&mut p, Id::Info);
             assert!(!p.safe() && safety::get().safe.is_none() && p.info.is_none());
-            assert!(p.item(Id::Play).unwrap().enabled);
+            assert_eq!(p.item(Id::Play).unwrap().enabled, p.animations, "unless Windows' animation effects are off");
         }
         // Losing the GPU here counts too.
         p.lose();
