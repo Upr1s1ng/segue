@@ -1,16 +1,17 @@
 //! The settings window, run as `segue --settings`. A process of its own, so closing it gives every byte back.
 //! Messages, mouse, keys and screen readers all become `In`; one `tick` and one `draw` do the rest.
 use crate::canvas::{color, Align, Canvas, Color, Font};
-use crate::controls::{self, caption, flyout, hit, items, rail, Edit, Id, Item, Kind, Model, R};
+use crate::controls::{self, caption, flyout, hit, items, rail, Dot, Edit, Id, Item, Kind, Model, R};
 use crate::engine::{smooth, Daytime, Engine, Event, Look};
 use crate::budget::Budget;
 use crate::gfx::{Gfx, Pane, Quality, Surface};
 use crate::library::{self, Entry, Filter};
 use crate::safety::{self, Mark, Reason};
-use crate::pair::{Pic, Pics, Turn};
+use crate::pair::{self, Pic, Pics, Turn, MARKS};
 use crate::settings::{self, Gentle, Paint, Preset, Settings, Style};
 use crate::studio::{Done, Job, Shown, Studio};
 use crate::win::{self, now_ms, Cmd};
+use crate::travel::Scene;
 use crate::update::{self, State, Step, Version};
 use crate::{about, album, faults, lockscreen, log, palette, setup, shelf, startup, uia};
 use std::collections::HashMap;
@@ -202,6 +203,8 @@ impl Ask {
 /// Our own web pages, as on the buttons of the About page.
 const PAGES: [&str; 3] = ["/blob/main/CHANGELOG.md", "/issues/new/choose", "/blob/main/PRIVACY.md"];
 
+const TIE_HELP: &str = "Drag from a thing in one picture to the same thing in the other";
+
 const NOT_REMOVED: &str = "The uninstaller did not start. Use Windows Settings > Apps > Installed apps instead.";
 
 /// The page about updates, help and uninstalling.
@@ -236,6 +239,16 @@ struct Info {
 struct Demo {
     id: Id,
     until: f64,
+}
+
+#[derive(Default)]
+struct Tie {
+    /// The first spot of a pair: which picture, and where in the window.
+    from: Option<(usize, (f32, f32))>,
+    /// It was only just picked, with the mouse still down.
+    fresh: bool,
+    /// Where the keyboard points, 0 to 1 of each picture.
+    at: [Option<(f32, f32)>; 2],
 }
 
 /// Everything on the GPU. Fields drop in order.
@@ -458,7 +471,9 @@ pub struct Panel {
     studio: Studio,
     /// What the preview was last given, and the pair that was asked for since.
     shown: Option<Box<Shown>>,
-    asked: Option<[Pic; 2]>,
+    asked: Option<Pics>,
+    /// The user is showing us which thing goes where.
+    tie: Option<Tie>,
     ask_at: Option<f64>,
     /// What the preview draws. Behind `set` while pictures are being worked on.
     seen: Paint,
@@ -544,6 +559,7 @@ impl Panel {
             framing: (shown.is_none() && set.paint().pics.is_some()).then_some((1, now)),
             shown,
             asked: None,
+            tie: None,
             ask_at: None,
             grab: None,
             sizes: HashMap::new(),
@@ -667,6 +683,7 @@ impl Panel {
 
     /// The settings page.
     fn laid(&self, naming: Option<usize>, pick: Option<(usize, [f32; 3])>, dialog: Option<&str>, info: Option<&str>) -> Vec<Item> {
+        let dots = self.tie.as_ref().map(|_| self.dots());
         items(&Model {
             set: &self.set,
             startup: self.startup,
@@ -680,6 +697,8 @@ impl Panel {
             can_play: self.animations && !self.safe() && !self.playing(),
             safe: self.safe(),
             room: self.room(),
+            can_tie: self.scene().is_some() || self.tie.is_some(),
+            tie: dots.as_deref(),
             update: self.about.waiting.is_some(),
         })
     }
@@ -700,6 +719,9 @@ impl Panel {
     }
 
     fn arrange(&mut self) {
+        if !self.set.mine || self.set.pair.is_none() {
+            self.tie = None;
+        }
         let ask = self.dialog.map(|d| d.words()[2]);
         self.items = if self.lib.open {
             self.shelved()
@@ -768,6 +790,11 @@ impl Panel {
                         self.edit.go(self.caret_at(d), false);
                     }
                     self.drag(d);
+                    match d {
+                        Id::Ground(n) => self.point(n, (mx, my)),
+                        Id::Spot(_) => self.press(d),
+                        _ => {}
+                    }
                 }
             }
             In::Up => {
@@ -775,6 +802,7 @@ impl Panel {
                 if let Some(d) = self.down.take() {
                     match self.item(d).map(|i| i.kind) {
                         Some(Kind::Slot) if moved => {}
+                        Some(Kind::Ground | Kind::Spot(_)) => self.let_go(),
                         Some(Kind::Slider(..)) if matches!(d, Id::Pos(_)) => {}
                         Some(Kind::Slider(..)) => self.show_motion(),
                         Some(Kind::Hue(_) | Kind::Shade(..) | Kind::Edit | Kind::Scroll(_)) | None => {}
@@ -1115,6 +1143,103 @@ impl Panel {
         self.ask_at = Some(self.now + FRAME_MS);
     }
 
+    /// The pictures taken apart, if that was done for what is chosen now.
+    fn scene(&self) -> Option<&Scene> {
+        let p = self.set.pair.filter(|_| self.set.mine)?;
+        let s = self.shown.as_ref().filter(|s| s.pics.same_work(&p) && s.maps.plain != Turn::Rings)?;
+        s.maps.scene.as_deref()
+    }
+
+    /// The things in both pictures.
+    fn dots(&self) -> Vec<Dot> {
+        let Some(s) = self.scene() else { return vec![] };
+        let mut v = vec![];
+        for (side, things) in s.found.iter().enumerate() {
+            let r = controls::ground(side);
+            for (n, t) in things.iter().enumerate().filter(|(_, t)| t.r > 0.0) {
+                let pair = s.ties.iter().position(|t| t[side] as usize == n);
+                // The middle of a planet may be far outside.
+                let to = |v: f32, lo: f32, len: f32| (lo + v * r.h).clamp(lo + 13.0, lo + len - 13.0);
+                let (x, y) = (to(t.x, r.x, r.w), to(t.y, r.y, r.h));
+                let place = |v: f32, w: [&'static str; 3]| w[((v * 3.0) as usize).min(2)];
+                let (across, down) = (place((x - r.x) / r.w, ["left", "middle", "right"]), place((y - r.y) / r.h, ["top", "middle", "bottom"]));
+                let goes = pair.map_or("not matched".into(), |p| format!("pair {}", p + 1));
+                v.push(Dot { side, n, x, y, pair, name: format!("Thing {} in the {} picture, {down} {across}, {goes}", n + 1, ["lock screen", "desktop"][side]) });
+            }
+        }
+        v
+    }
+
+    /// Where a whole picture lies behind its place on the page.
+    fn behind(&self, side: usize) -> Option<R> {
+        let p = self.two()?[side];
+        let (w, h) = *self.sizes.get(&p.id)?;
+        Some(controls::spread(&controls::ground(side), (w as f32, h as f32), p.pos))
+    }
+
+    /// The user means the thing at this spot of the window. Two spots make a pair.
+    fn point(&mut self, side: usize, at: (f32, f32)) {
+        let Some(t) = &mut self.tie else { return };
+        match t.from.filter(|f| f.0 != side) {
+            None => {
+                (t.from, t.fresh) = (Some((side, at)), true);
+                uia::announce("Now the same thing in the other picture");
+            }
+            Some((_, first)) => {
+                t.from = None;
+                let (a, b) = if side == 1 { (first, at) } else { (at, first) };
+                self.link(a, b);
+            }
+        }
+        self.redraw = true;
+    }
+
+    /// The mouse button went up: over the other picture that makes a pair, over nothing it was a mistake.
+    fn let_go(&mut self) {
+        let Some((x, y)) = self.mouse else { return };
+        let Some(t) = &mut self.tie else { return };
+        let Some((side, (fx, fy))) = t.from.filter(|_| std::mem::take(&mut t.fresh)) else { return };
+        if controls::ground(1 - side).has(x, y) {
+            // On a thing's number the middle of the thing is meant.
+            let on = self.dots().into_iter().find(|d| d.side != side && (d.x - x).hypot(d.y - y) < 11.0);
+            self.point(1 - side, on.map_or((x, y), |d| (d.x, d.y)));
+        } else if (x - fx).hypot(y - fy) > 16.0 {
+            self.tie = Some(Tie { from: None, ..self.tie.take().unwrap_or_default() });
+        }
+    }
+
+    fn link(&mut self, a: (f32, f32), b: (f32, f32)) {
+        let (Some(mut p), Some(ra), Some(rb)) = (self.set.pair, self.behind(0), self.behind(1)) else { return };
+        let part = |(x, y): (f32, f32), r: R| [(x - r.x) / r.w, (y - r.y) / r.h].map(|v| (v * 1000.0).round().clamp(0.0, 1000.0) as u16);
+        let ([ax, ay], [bx, by]) = (part(a, ra), part(b, rb));
+        // A new word about the same thing replaces the old one.
+        let things = self.scene().map(|s| s.found.clone()).unwrap_or_default();
+        let on = |side: usize, (x, y): (f32, f32)| {
+            let r = controls::ground(side);
+            let (x, y) = ((x - r.x) / r.h, (y - r.y) / r.h);
+            (0..things[side].len()).filter(|n| (things[side][*n].x - x).hypot(things[side][*n].y - y) < things[side][*n].r).min_by(|n, k| things[side][*n].r.total_cmp(&things[side][*k].r))
+        };
+        let same = |side: usize, old: (f32, f32), new: (f32, f32)| (old.0 - new.0).hypot(old.1 - new.1) < 12.0 || on(side, old).is_some_and(|n| on(side, new) == Some(n));
+        let mut marks: Vec<pair::Mark> = p.marks.iter().flatten().copied().filter(|m| {
+            let (u, v) = Self::ends(m, ra, rb);
+            !same(0, u, a) && !same(1, v, b)
+        }).collect();
+        marks.push([ax, ay, bx, by]);
+        let spare = marks.len().saturating_sub(MARKS);
+        p.marks = std::array::from_fn(|i| marks.get(i + spare).copied());
+        // Asked for something else, they would not see what they just did.
+        p.turn = p.turn.map(|_| Turn::Travel);
+        self.framing = None;
+        self.choose(p);
+        uia::announce("Linked");
+    }
+
+    /// Where a mark is in the window.
+    fn ends(m: &pair::Mark, a: R, b: R) -> ((f32, f32), (f32, f32)) {
+        let at = |x: u16, y: u16, r: R| (r.x + x as f32 / 1000.0 * r.w, r.y + y as f32 / 1000.0 * r.h);
+        (at(m[0], m[1], a), at(m[2], m[3], b))
+    }
+
     /// Get the preview to where the settings are. Pictures take a moment.
     fn follow(&mut self) {
         let paint = self.set.paint();
@@ -1126,16 +1251,15 @@ impl Panel {
             self.ask_at = None;
             return;
         };
-        let two = [p.a, p.b];
-        if self.shown.as_ref().is_some_and(|s| [s.pics.a, s.pics.b] == two) && self.asked.is_none_or(|a| a == two) {
-            self.asked = Some(two);
+        if self.shown.as_ref().is_some_and(|s| s.pics.same_work(&p)) && self.asked.is_none_or(|a| a.same_work(&p)) {
+            self.asked = Some(p);
             self.ask_at = None;
             if paint != self.seen {
                 self.wear(paint);
             }
-        } else if self.asked != Some(two) && self.down.is_none() && self.ask_at.is_none_or(|t| self.now >= t) {
+        } else if !self.asked.is_some_and(|a| a.same_work(&p)) && self.down.is_none() && self.ask_at.is_none_or(|t| self.now >= t) {
             self.ask_at = None;
-            self.asked = Some(two);
+            self.asked = Some(p);
             self.studio.ask(Job::Show(p, self.stage.big()));
         }
     }
@@ -1187,9 +1311,9 @@ impl Panel {
                 Err(e) => log!("settings: pictures {}: {e}", p.text()),
             },
             Done::Shown(p, r) => {
-                let two = [p.a, p.b];
+                let wanted = self.asked.is_some_and(|a| a.same_work(&p));
                 match r {
-                    Ok(s) if self.asked == Some(two) => {
+                    Ok(s) if wanted => {
                         let was = self.remark();
                         self.shown = Some(s);
                         self.follow();
@@ -1201,7 +1325,7 @@ impl Panel {
                             self.save_soon();
                         }
                     }
-                    Err(e) if self.asked == Some(two) => {
+                    Err(e) if wanted => {
                         log!("settings: pictures {}: {e}", p.text());
                         self.say("One of these pictures is gone or damaged. Choose it again.", "Close", Act::Nothing, Some(INFO_MS));
                     }
@@ -1240,7 +1364,7 @@ impl Panel {
         let b = good[1].or(was.map(|p| p.b)).or(good[0]);
         if let (Some(a), Some(b), true) = (a, b, good != [None; 2]) {
             self.framing = None;
-            self.choose(Pics { a, b, turn: was.and_then(|p| p.turn) });
+            self.choose(Pics { a, b, turn: was.and_then(|p| p.turn), marks: Default::default() });
             self.follow();
         }
     }
@@ -1250,10 +1374,11 @@ impl Panel {
         let Some(p) = self.set.paint().pics else {
             return if self.set.mine { "Choose one, or drop two here".into() } else { String::new() };
         };
-        let Some(s) = self.shown.as_ref().filter(|s| [s.pics.a, s.pics.b] == [p.a, p.b]) else { return "Getting them ready…".into() };
+        let Some(s) = self.shown.as_ref().filter(|s| s.pics.same_work(&p)) else { return "Getting them ready…".into() };
         let word = controls::turn_word(s.maps.play(p.turn));
         match p.turn {
             None => format!("Auto plays {word}"),
+            Some(Turn::Travel) if self.scene().is_some_and(|s| s.ties.is_empty()) => "Nothing in common, only the focus moves".into(),
             Some(t) if s.maps.play(p.turn) != t => format!("Not alike enough, so {word} plays"),
             _ => String::new(),
         }
@@ -1406,6 +1531,12 @@ impl Panel {
         if k == VK_ESCAPE {
             if self.dialog.is_some() {
                 self.press(Id::No);
+            } else if self.tie.is_some() && !self.lib.open && !self.about.open && self.pick.is_none() && self.naming.is_none() {
+                if self.tie.as_mut().is_none_or(|t| t.from.take().is_none()) {
+                    self.tie = None;
+                    self.arrange();
+                    self.focus_on(Some(Id::Tie));
+                }
             } else if let Some((i, _)) = self.pick {
                 self.edit = Edit::new(&self.hex(), 7);
                 self.close_pick();
@@ -1461,6 +1592,15 @@ impl Panel {
                 self.slide(f, to.max(0.0));
                 if !pos {
                     self.show_motion();
+                }
+            }
+            Kind::Ground if side != 0.0 => {
+                if let (Id::Ground(n), Some(t)) = (f, &mut self.tie) {
+                    let (x, y) = t.at[n].unwrap_or((0.5, 0.5));
+                    let up = matches!(k, VK_UP | VK_DOWN);
+                    let (x, y) = (if up { x } else { x + side * 0.02 }.clamp(0.0, 0.999), if up { y - side * 0.03 } else { y }.clamp(0.0, 0.999));
+                    t.at[n] = Some((x, y));
+                    uia::announce(&format!("{:.0} across, {:.0} down", x * 100.0, y * 100.0));
                 }
             }
             Kind::Hue(h) if side != 0.0 => self.slide(f, h + side * 4.0),
@@ -1677,13 +1817,13 @@ impl Panel {
             Id::Swap => {
                 if let Some(p) = self.set.pair {
                     self.framing = None;
-                    self.choose(Pics { a: p.b, b: p.a, turn: p.turn });
+                    self.choose(Pics { a: p.b, b: p.a, marks: p.marks.map(|m| m.map(|[x, y, u, v]| [u, v, x, y])), ..p });
                     uia::announce("Swapped");
                 }
             }
             Id::Turn(i) => {
                 if let Some(p) = self.set.pair {
-                    self.choose(Pics { turn: i.checked_sub(1).map(|i| Turn::ALL[i.min(5)]), ..p });
+                    self.choose(Pics { turn: i.checked_sub(1).map(|i| Turn::ALL[i.min(Turn::ALL.len() - 1)]), ..p });
                     self.follow();
                     uia::announce(&self.remark());
                     self.arrange();
@@ -1692,6 +1832,33 @@ impl Panel {
                     if ready {
                         self.play();
                     }
+                }
+            }
+            Id::Tie => {
+                if self.tie.take().is_none() {
+                    (self.framing, self.demo, self.tie) = (None, None, Some(Tie::default()));
+                    uia::announce(TIE_HELP);
+                }
+            }
+            Id::Ground(n) => {
+                let ((x, y), r) = (self.tie.as_ref().and_then(|t| t.at[n]).unwrap_or((0.5, 0.5)), controls::ground(n));
+                self.point(n, (r.x + x * r.w, r.y + y * r.h));
+            }
+            Id::Spot(_) => {
+                if let Some(d) = self.dots().into_iter().find(|d| d.id() == id) {
+                    self.point(d.side, (d.x, d.y));
+                }
+            }
+            Id::Untie => {
+                if let Some(p) = self.set.pair {
+                    self.choose(Pics { marks: Default::default(), ..p });
+                }
+            }
+            Id::Tied => {
+                self.tie = None;
+                self.focus_on(None);
+                if self.item(Id::Play).is_some_and(|i| i.enabled) {
+                    self.play();
                 }
             }
             Id::Color(i) => {
@@ -1914,7 +2081,7 @@ impl Panel {
     // ---- The preview
 
     fn play(&mut self) {
-        (self.demo, self.framing) = (None, None);
+        (self.demo, self.framing, self.tie) = (None, None, None);
         self.engine.on(Event::LockFrame(Self::daytime(&self.set)), self.now);
         self.engine.on(Event::Lock, self.now);
         self.intro = Some(self.now);
@@ -2073,7 +2240,7 @@ impl Panel {
         let mut wholes: Vec<_> = self.two().filter(|_| self.set.mine).into_iter().flatten().map(|p| (p.id, self.stage.tile())).collect();
         let big = self.stage.big();
         for (i, p) in self.two().filter(|_| self.set.mine).into_iter().flatten().enumerate() {
-            if self.framing.is_some_and(|f| f.0 == i) || self.stage.whole(p.id, big).is_some() {
+            if self.tie.is_some() || self.framing.is_some_and(|f| f.0 == i) || self.stage.whole(p.id, big).is_some() {
                 wholes.push((p.id, big));
             }
         }
@@ -2258,12 +2425,83 @@ impl Panel {
         shown.or(self.set.pair).map(Paint::pictures).map(small)
     }
 
-    fn draw_all(&self, lock: f32, desk: f32) -> Result<()> {
+    /// Both pictures next to each other, and lines between the things that are the same.
+    fn draw_tie(&self) -> Result<()> {
+        let (c, t, v) = (&self.stage.canvas, &self.theme, controls::VIEW);
+        let (Some(tie), Some(two)) = (&self.tie, self.two()) else { return Ok(()) };
+        c.fill(v, 8.0, t.float);
+        c.frame(v, 8.0, 1.0, t.line);
+        c.text("Which thing goes where", R::new(v.x + 14.0, v.y + 14.0, 500.0, 20.0), Font::Strong, Align::Left, false, t.text)?;
+        c.text(TIE_HELP, R::new(v.x + 14.0, v.y + 36.0, 540.0, 18.0), Font::Small, Align::Left, false, t.soft)?;
+        for i in 0..2 {
+            let r = controls::ground(i);
+            // The small one is there already.
+            let whole = [self.stage.big(), self.stage.tile()].into_iter().find_map(|s| self.stage.whole(two[i].id, s));
+            match whole.zip(self.behind(i)) {
+                Some((b, all)) => c.part(b, all, r, 4.0)?,
+                None => c.fill(r, 4.0, t.ctl[0]),
+            }
+            c.frame(r, 4.0, 1.0, t.ctl_line);
+            c.text(controls::SLOTS[i], R::new(r.x, r.bottom() + 6.0, r.w, 18.0), Font::Small, Align::Middle, false, t.text)?;
+        }
+        if let Some(s) = self.scene() {
+            for i in 0..2 {
+                let r = controls::ground(i);
+                c.clip(Some(r));
+                s.found[i].iter().filter(|t| t.round > 0.0).for_each(|t| c.ring(r.x + t.x * r.h, r.y + t.y * r.h, t.r * r.h, 1.5, color(0xFFFFFF, 0.6)));
+                c.clip(None);
+            }
+        }
+        let tie_line = |a: (f32, f32), b: (f32, f32)| {
+            c.line(a, b, 4.0, color(0, 0.45));
+            c.line(a, b, 2.0, color(0xFFFFFF, 0.9));
+        };
+        let words = match self.scene() {
+            Some(s) => {
+                let dots = self.dots();
+                for (n, _) in s.ties.iter().enumerate() {
+                    let of = |side| dots.iter().find(|d| d.side == side && d.pair == Some(n)).map(|d| (d.x, d.y));
+                    if let (Some(a), Some(b)) = (of(0), of(1)) {
+                        tie_line(a, b);
+                    }
+                }
+                match (tie.from, s.ties.len()) {
+                    (Some(_), _) => "Now the same thing in the other picture".into(),
+                    (_, 0) => "Nothing is linked yet".into(),
+                    (_, 1) => "1 thing moves to its new place".into(),
+                    (_, n) => format!("{n} things move to their new places"),
+                }
+            }
+            None => {
+                if let (Some(p), Some(a), Some(b)) = (self.set.pair, self.behind(0), self.behind(1)) {
+                    for (a, b) in p.marks.iter().flatten().map(|m| Self::ends(m, a, b)).filter(|(a, b)| controls::ground(0).has(a.0, a.1) && controls::ground(1).has(b.0, b.1)) {
+                        tie_line(a, b);
+                    }
+                }
+                "Working it out…".into()
+            }
+        };
+        c.text(&words, R::new(v.x + 14.0, controls::ground(0).bottom() + 34.0, v.w - 28.0, 20.0), Font::Body, Align::Middle, false, t.text)?;
+        if let Some((_, a)) = tie.from {
+            if let (true, Some(m)) = (tie.fresh, self.mouse) {
+                tie_line(a, m);
+            }
+            c.ring(a.0, a.1, 14.0, 5.0, color(0, 0.45));
+            c.ring(a.0, a.1, 14.0, 2.5, color(0xFFFFFF, 1.0));
+        }
+        Ok(())
+    }
+
+    fn draw_all(&self, mut lock: f32, mut desk: f32) -> Result<()> {
         let (c, t) = (&self.stage.canvas, &self.theme);
         let v = controls::VIEW;
         c.picture(&self.stage.view, v, 8.0)?;
         if let Some((b, all)) = self.framed() {
             c.part(b, all, v, 8.0)?;
+        }
+        if self.tie.is_some() {
+            (lock, desk) = (0.0, 0.0);
+            self.draw_tie()?;
         }
         if lock > 0.0 {
             let white = color(0xFFFFFF, lock);
@@ -2431,6 +2669,25 @@ impl Panel {
                     }
                 }
                 c.text(controls::SLOTS[n], caption(&r), Font::Small, Align::Middle, false, t.text)?;
+            }
+            Kind::Ground => {
+                if let (true, Id::Ground(n), Some(tie)) = (focus, i.id, &self.tie) {
+                    let (x, y) = tie.at[n].unwrap_or((0.5, 0.5));
+                    let (x, y) = (r.x + x * r.w, r.y + y * r.h);
+                    for (w, ink) in [(4.0, color(0, 0.6)), (2.0, color(0xFFFFFF, 1.0))] {
+                        c.line((x - 12.0, y), (x + 12.0, y), w, ink);
+                        c.line((x, y - 12.0), (x, y + 12.0), w, ink);
+                    }
+                }
+            }
+            Kind::Spot(pair) => {
+                let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                c.dot(x, y, if hot { 12.0 } else { 11.0 }, if pair.is_some() { t.accent } else { color(0x202020, 0.75) });
+                c.ring(x, y, 10.5, 1.5, color(0xFFFFFF, 0.9));
+                if let Some(n) = pair {
+                    c.text(&(n + 1).to_string(), r, Font::Small, Align::Middle, false, t.on_accent)?;
+                }
+                ring = (r.inset(-3.0), 14.0);
             }
             Kind::Swatch(rgb) => {
                 let n = (rgb[0] as u32) << 16 | (rgb[1] as u32) << 8 | rgb[2] as u32;
@@ -2713,7 +2970,7 @@ impl Panel {
 
 /// What tells two small pictures apart. How they turn into each other cannot be seen there.
 fn small(p: Paint) -> Paint {
-    Paint { pics: p.pics.map(|p| Pics { turn: None, ..p }), ..p }
+    Paint { pics: p.pics.map(|p| Pics { turn: None, marks: Default::default(), ..p }), ..p }
 }
 
 fn edit_font(id: Id) -> Font {
@@ -3391,7 +3648,7 @@ mod tests {
         // Swapped, and with a transition of its own, which plays at once.
         worked(&mut p, "ready", calm);
         click(&mut p, Id::Swap);
-        assert_eq!(p.set.pair, Some(Pics { a: two.b, b: two.a, turn: None }));
+        assert_eq!(p.set.pair, Some(Pics { a: two.b, b: two.a, turn: None, marks: Default::default() }));
         worked(&mut p, "ready", calm);
         click(&mut p, Id::Turn(3));
         assert!(p.set.pair.unwrap().turn == Some(Turn::Silk) && p.playing() && p.remark().is_empty());
@@ -3456,14 +3713,97 @@ mod tests {
         assert!(q.set.pair == p.set.pair && (q.seen.pics == q.set.pair || q.framing.is_some()));
     }
 
+    /// Two pictures of a red ball, elsewhere and of another size.
+    fn balls() -> [PathBuf; 2] {
+        [([300.0, 250.0], 80.0, "ball-a.png"), ([700.0, 200.0], 130.0, "ball-b.png")].map(|([x, y], r, name)| {
+            let px: Vec<u8> = (0..540).flat_map(|j| (0..960).flat_map(move |i| if (i as f32 - x).hypot(j as f32 - y) < r { [50, 60, 210, 255] } else { [200, (170 + j / 20) as u8, 150, 255] })).collect();
+            let _ = std::fs::create_dir_all(log::dir());
+            let p = log::dir().join(name);
+            palette::save_png(&p, 960, 540, &px).unwrap();
+            p
+        })
+    }
+
+    #[test]
+    fn things_can_be_linked_by_hand_and_with_the_keyboard() {
+        let (mut p, _one) = panel(true, 1.0);
+        assert!(p.item(Id::Tie).is_none(), "only for pictures");
+        click(&mut p, Id::Mine);
+        assert!(!p.item(Id::Tie).unwrap().enabled);
+        give(&mut p, &balls(), None);
+        worked(&mut p, "ready", calm);
+        wait(&mut p, 3000.0);
+        click(&mut p, Id::Tie);
+        let numbers = |p: &Panel| p.items.iter().filter(|i| matches!(i.kind, Kind::Spot(Some(_)))).count();
+        assert_eq!(numbers(&p), 2, "the ball was found in both: {:?}", p.dots());
+        p.draw().unwrap();
+
+        // Dragged from one picture to the other.
+        let marks = |p: &Panel| p.set.pair.unwrap().marks.iter().flatten().copied().collect::<Vec<_>>();
+        let (a, b) = (controls::ground(0), controls::ground(1));
+        let drag = |p: &mut Panel, from: (f32, f32), to: (f32, f32)| {
+            p.input(In::Move(from.0, from.1));
+            p.input(In::Down(from.0, from.1));
+            p.input(In::Move((from.0 + to.0) / 2.0, to.1));
+            p.draw().unwrap();
+            p.input(In::Move(to.0, to.1));
+            p.input(In::Up);
+        };
+        drag(&mut p, (a.x + 0.8 * a.w, a.y + 0.8 * a.h), (b.x + 0.2 * b.w, b.y + 0.7 * b.h));
+        let one = marks(&p);
+        assert!(one.len() == 1 && one[0].iter().zip([800, 800, 200, 700]).all(|(v, w)| v.abs_diff(w) <= 4), "{one:?}");
+        worked(&mut p, "taken apart again", calm);
+        assert!(p.scene().unwrap().marked && p.remark().ends_with("Travel"), "{}", p.remark());
+        wait(&mut p, 1500.0);
+        assert_eq!(settings::get().pair, p.set.pair, "kept");
+        // Let go outside: nothing happens. The same thing again: the new word counts.
+        drag(&mut p, (a.x + 0.5 * a.w, a.y + 0.2 * a.h), (a.x + 0.5 * a.w, a.y - 30.0));
+        assert!(marks(&p) == one && p.tie.as_ref().unwrap().from.is_none());
+        drag(&mut p, (b.x + 0.5 * b.w, b.y + 0.9 * b.h), (a.x + 0.8 * a.w, a.y + 0.79 * a.h));
+        assert!(marks(&p).len() == 1 && marks(&p) != one, "{:?}", marks(&p));
+        worked(&mut p, "ready", calm);
+        click(&mut p, Id::Untie);
+        assert!(marks(&p).is_empty());
+        worked(&mut p, "ready", calm);
+
+        // With keys only: arrows, Enter, over to the other picture, Enter.
+        p.input(In::Focus(Id::Ground(0)));
+        (0..5).for_each(|_| key(&mut p, VK_RIGHT));
+        key(&mut p, VK_RETURN);
+        assert!(p.tie.as_ref().unwrap().from.is_some());
+        p.input(In::Focus(Id::Ground(1)));
+        key(&mut p, VK_DOWN);
+        p.draw().unwrap();
+        key(&mut p, VK_RETURN);
+        assert!(marks(&p).len() == 1 && marks(&p)[0][0].abs_diff(600) <= 4 && marks(&p)[0][3].abs_diff(530) <= 4, "{:?}", marks(&p));
+        worked(&mut p, "ready", calm);
+        // What a screen reader presses.
+        click(&mut p, Id::Untie);
+        worked(&mut p, "ready", calm);
+        let spots: Vec<Id> = p.items.iter().filter(|i| matches!(i.kind, Kind::Spot(Some(_)))).map(|i| i.id).collect();
+        spots.iter().for_each(|id| p.input(In::Press(*id)));
+        assert_eq!(marks(&p).len(), 1);
+
+        // Swapped with the pictures, and gone with them.
+        let m = marks(&p)[0];
+        click(&mut p, Id::Swap);
+        assert_eq!(marks(&p), [[m[2], m[3], m[0], m[1]]]);
+        key(&mut p, VK_ESCAPE);
+        assert!(p.tie.is_none() && p.item(Id::Ground(0)).is_none());
+        give(&mut p, &[sample("turned.jpg")], Some(Id::Slot(0)));
+        assert!(marks(&p).is_empty());
+    }
+
     #[test]
     fn every_word_about_pictures_fits() {
         let (p, _one) = panel(true, 1.0);
         let c = &p.stage.canvas;
         for t in controls::TURNS {
-            assert!(c.width(t, Font::Small) < 44.0, "{t}");
+            assert!(c.width(t, Font::Small) < 40.0, "{t}");
             assert!(c.width(&format!("Not alike enough, so {t} plays"), Font::Small) < controls::REMARK.w);
         }
+        assert!(c.width("Nothing in common, only the focus moves", Font::Small) < controls::REMARK.w);
+        assert!(c.width("Link things", Font::Body) < 118.0 - 40.0 && c.width("Start over", Font::Body) < 88.0 && c.width(TIE_HELP, Font::Small) < 540.0);
         for s in library::looks().map(|l| l.name).chain(["Own colours", "Library", "My pictures"]) {
             assert!(c.width(s, Font::Small) < 112.0, "{s} {}", c.width(s, Font::Small));
         }
@@ -3511,6 +3851,38 @@ mod tests {
         for (i, t) in [400.0, 850.0, 700.0, 900.0].into_iter().enumerate() {
             wait(&mut p, t);
             shot(&mut p, &format!("play-{i}"));
+        }
+    }
+
+    /// `TIE=lock.jpg,desktop.jpg`
+    #[test]
+    #[ignore = "writes pictures"]
+    fn linking() {
+        let Ok(two) = std::env::var("TIE") else { return };
+        let files: Vec<PathBuf> = two.split(',').map(PathBuf::from).collect();
+        for dark in [true, false] {
+            let n = if dark { "dark" } else { "light" };
+            let (mut p, _one) = panel(dark, 1.5);
+            click(&mut p, Id::Mine);
+            give(&mut p, &files, None);
+            worked(&mut p, "ready", calm);
+            wait(&mut p, 3000.0);
+            shot(&mut p, &format!("travel-{n}"));
+            println!("{}", p.remark());
+            click(&mut p, Id::Tie);
+            p.input(In::Leave);
+            p.draw().unwrap();
+            worked(&mut p, "both pictures", |p| p.stage.wholes.iter().all(|w| w.2.is_some()));
+            shot(&mut p, &format!("link-{n}"));
+            let (a, b) = (controls::ground(0), controls::ground(1));
+            p.input(In::Down((a.x + 100.0) * 1.5, (a.y + 120.0) * 1.5));
+            p.input(In::Move((b.x + 60.0) * 1.5, (b.y + 90.0) * 1.5));
+            shot(&mut p, &format!("link-drag-{n}"));
+            p.input(In::Up);
+            shot(&mut p, &format!("link-working-{n}"));
+            worked(&mut p, "ready", calm);
+            p.input(In::Leave);
+            shot(&mut p, &format!("link-done-{n}"));
         }
     }
 

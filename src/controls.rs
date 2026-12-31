@@ -83,6 +83,13 @@ pub enum Id {
     Swap,
     /// 0 = whichever suits, then as in `Turn::ALL`.
     Turn(usize),
+    /// Show and correct which thing in one picture is which in the other. Open: the two pictures, the things found in
+    /// them (as in `Dot::id`), and forgetting what the user said.
+    Tie,
+    Ground(usize),
+    Spot(usize),
+    Untie,
+    Tied,
     Daily,
     Restore,
     Shade,
@@ -146,6 +153,28 @@ pub enum Kind {
     Heart(bool),
     /// Upright, in percent.
     Scroll(u32),
+    /// A picture to point into.
+    Ground,
+    /// A thing in it, and the number it shares with its partner.
+    Spot(Option<usize>),
+}
+
+/// A thing found in one of the user's pictures.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dot {
+    pub side: usize,
+    /// Which of the things in that picture.
+    pub n: usize,
+    pub x: f32,
+    pub y: f32,
+    pub pair: Option<usize>,
+    pub name: String,
+}
+
+impl Dot {
+    pub fn id(&self) -> Id {
+        Id::Spot(self.side * 8 + self.n)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -181,11 +210,20 @@ pub struct Model<'a> {
     pub safe: bool,
     /// Whether the picture in each slot sticks out over the screen, so its position matters.
     pub room: [bool; 2],
+    /// There is something to tie together, and what was found, if the user is at it.
+    pub can_tie: bool,
+    pub tie: Option<&'a [Dot]>,
+}
+
+/// The two pictures side by side, over the preview and of the same shape.
+pub fn ground(i: usize) -> R {
+    let w = 362.0;
+    R::new([VIEW.x + 14.0, VIEW.right() - 14.0 - w][i.min(1)], VIEW.y + 84.0, w, w * VIEW.h / VIEW.w)
 }
 
 pub const GENTLES: [&str; 3] = ["Auto", "On", "Off"];
 pub const SLOTS: [&str; 2] = ["Lock screen", "Desktop"];
-pub const TURNS: [&str; 7] = ["Auto", "Melt", "Ink", "Silk", "Ripple", "Depth", "Match"];
+pub const TURNS: [&str; 8] = ["Auto", "Melt", "Ink", "Silk", "Ripple", "Depth", "Match", "Travel"];
 const COLORS: [&str; 4] = ["Background", "Colour 1", "Colour 2", "Colour 3"];
 
 pub fn turn_word(t: Turn) -> &'static str {
@@ -245,6 +283,10 @@ pub fn note(id: Id) -> Option<&'static str> {
         Id::Slot(_) => Some("Press to choose a picture, or drop one here"),
         Id::Turn(0) => Some("Picks the one that suits the two pictures"),
         Id::Turn(6) => Some("Moves shapes both pictures have in common. For two pictures of the same scene"),
+        Id::Turn(7) => Some("Moves the things both pictures show to their new places, as if a camera moved. For a new view of the same things"),
+        Id::Tie => Some("Shows which thing in one picture is which in the other, and lets you change it"),
+        Id::Ground(_) => Some("Arrow keys move the pointer, Enter picks the spot. Then do the same in the other picture"),
+        Id::Spot(_) => Some("Press, then press the same thing in the other picture"),
         Id::Library => Some("Many more styles and colours to choose from"),
         Id::Heart(_) => Some("Keeps this look among your favourites"),
         Id::Updates => Some("Off: Segue goes online only when you press the button above"),
@@ -297,6 +339,19 @@ pub fn items(m: &Model) -> Vec<Item> {
     let text = |main| Kind::Button { icon: None, main };
     add(Id::Play, R::new(20.0, 448.0, 124.0, 32.0), Kind::Button { icon: Some('\u{E768}'), main: true }, "Play unlock", m.can_play);
     add(Id::Full, R::new(152.0, 448.0, 210.0, 32.0), Kind::Button { icon: Some('\u{E740}'), main: false }, "Play on the whole screen", m.can_play && !m.set.off && !m.safe);
+    if m.set.mine {
+        add(Id::Tie, R::new(370.0, 448.0, 118.0, 32.0), Kind::Button { icon: Some('\u{E71B}'), main: false }, "Link things", m.can_tie);
+    }
+    if let Some(dots) = m.tie {
+        for i in 0..2 {
+            add(Id::Ground(i), ground(i), Kind::Ground, ["Point into the lock screen picture", "Point into the desktop picture"][i], true);
+            for d in dots.iter().filter(|d| d.side == i) {
+                add(d.id(), R::new(d.x - 11.0, d.y - 11.0, 22.0, 22.0), Kind::Spot(d.pair), &d.name, true);
+            }
+        }
+        add(Id::Untie, R::new(VIEW.right() - 194.0, VIEW.y + 16.0, 96.0, 32.0), text(false), "Start over", m.set.pair.is_some_and(|p| p.marks[0].is_some()));
+        add(Id::Tied, R::new(VIEW.right() - 90.0, VIEW.y + 16.0, 76.0, 32.0), text(true), "Done", true);
+    }
 
     let tile = |i: usize| R::new(20.0 + i as f32 * STEP - m.scroll, 528.0, TILE.0, TILE.1);
     add(Id::Save, tile(0), Kind::Tile { on: false }, "Save current look", true);
@@ -338,7 +393,7 @@ pub fn items(m: &Model) -> Vec<Item> {
         }
         let now = m.set.pair.map(|p| p.turn.map_or(0, |t| t as usize + 1));
         for (i, n) in TURNS.into_iter().enumerate() {
-            add(Id::Turn(i), R::new(SIDE + 13.0 + i as f32 * 48.0, 310.0, 48.0, 32.0), Kind::Choice(now == Some(i)), n, now.is_some());
+            add(Id::Turn(i), R::new(SIDE + 13.0 + i as f32 * 42.0, 310.0, 42.0, 32.0), Kind::Choice(now == Some(i)), n, now.is_some());
         }
     }
     let colors = m.set.paint().colors;
@@ -524,7 +579,7 @@ mod tests {
         let mut set = Settings::parse("");
         set.colors = Some(Style::Ink.colors());
         let presets = crate::settings::starters();
-        let m = |pick, dialog, naming, info| Model { set: &set, startup: true, presets: &presets, scroll: 0.0, look: "Harbour", naming, pick, dialog, info, can_play: true, safe: false, room: [true; 2], update: false };
+        let m = |pick, dialog, naming, info| Model { set: &set, startup: true, presets: &presets, scroll: 0.0, look: "Harbour", naming, pick, dialog, info, can_play: true, safe: false, room: [true; 2], update: false, can_tie: true, tie: None };
         let pictures = Settings { mine: true, pair: Pics::parse("1.50 2.50 silk"), ..set.clone() };
         for set in [&set, &pictures] {
             let plain = items(&Model { set, ..m(None, None, Some(1), None) });
@@ -542,6 +597,14 @@ mod tests {
                 assert!(card.iter().any(|c| r.x >= c.x && r.y >= c.y && r.right() <= c.right() + 0.1 && r.bottom() <= c.bottom() + 0.1), "{r:?} is on a card");
             }
         }
+        // The two pictures lie over the preview and leave room for the message bar.
+        let dots = [Dot { side: 0, n: 1, x: ground(0).x + 13.0, y: ground(0).bottom() - 13.0, pair: Some(0), name: "a".into() }];
+        let v = items(&Model { set: &pictures, tie: Some(&dots), ..m(None, None, None, Some("Close")) });
+        for a in v.iter().filter(|a| matches!(a.id, Id::Ground(_) | Id::Spot(_) | Id::Untie | Id::Tied)) {
+            assert_eq!(a.r.cut(&VIEW), a.r, "{a:?}");
+            assert!(!overlap(&a.r, &INFO) && v.iter().all(|b| a.id == b.id || !overlap(&a.r, &b.r) || matches!((a.id, b.id), (Id::Ground(_), Id::Spot(_)) | (Id::Spot(_), Id::Ground(_)))), "{a:?}");
+        }
+        assert_eq!(hit(&v, dots[0].x, dots[0].y, None, None), Some(dots[0].id()), "a thing lies on its picture");
         for i in 0..4 {
             let v = items(&m(Some((i, [10.0, 0.5, 0.5])), None, None, None));
             let f = flyout(i);

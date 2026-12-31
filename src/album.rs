@@ -2,6 +2,7 @@
 //! out for the pair in use, ready to go to the GPU without decoding or thinking. No GPU here.
 use crate::pair::{self, Img, Maps, Pic, Pics, Turn};
 use crate::palette::save_png;
+use crate::travel::{self, Scene};
 use crate::{log, settings, win};
 use std::hash::Hasher;
 use std::io::{Read, Write};
@@ -13,7 +14,8 @@ use windows::Win32::Foundation::*;
 const MOST_PIXELS: u64 = 210_000_000;
 /// How far a picture may stick out over the screens on its long side, in screens.
 const LONGEST: u32 = 3;
-const MAGIC: &[u8; 8] = b"SeguePr1";
+/// Goes up when anything in the file changes, and `name` with it.
+const MAGIC: &[u8; 8] = b"SeguePr2";
 
 pub fn dir() -> PathBuf {
     log::dir().join("pictures")
@@ -91,9 +93,35 @@ pub struct Ready {
     pub maps: Maps,
 }
 
-/// The turn is not in the name: it changes nothing in here.
+/// The turn is not in the name: it changes nothing in here. Files of Segue 0.1.2 and before have no `2`, so they are
+/// never taken for ready, and `tidy` removes them.
 fn name(p: &Pics) -> String {
-    format!("ready-{}-{}-", p.a.text(), p.b.text())
+    let marks: Vec<String> = p.marks.iter().flatten().map(|m| m.map(|v| v.to_string()).join("_")).collect();
+    format!("ready-2-{}-{}-{}-", marks.join("+"), p.a.text(), p.b.text())
+}
+
+/// The user's marks as x and y in A and in B, 0..1 of what a screen of this size shows. Those outside it are left out.
+fn spots(p: &Pics, size: (u32, u32)) -> Vec<[f32; 4]> {
+    let part = |c: Pic| pair::size_of(&file(c.id)).ok().map(|own| (own, pair::crop(own, size, (c.pos as f32 / 100.0, c.pos as f32 / 100.0))));
+    let (true, Some(a), Some(b)) = (p.marks[0].is_some(), part(p.a), part(p.b)) else { return vec![] };
+    let on = |v: u16, own: u32, at: u32, len: u32| (v as f32 / 1000.0 * own as f32 - at as f32) / len as f32;
+    p.marks.iter().flatten().map(|m| {
+        let ((ow, oh), (x, y, w, h)) = a;
+        let ((pw, ph), (u, v, k, l)) = b;
+        [on(m[0], ow, x, w), on(m[1], oh, y, h), on(m[2], pw, u, k), on(m[3], ph, v, l)]
+    }).filter(|m| m.iter().all(|v| (0.0..=1.0).contains(v))).collect()
+}
+
+/// Everything the shaders need for two pictures of this size.
+pub fn work_out(p: &Pics, a: &Img, b: &Img) -> Maps {
+    let (maps, scene) = std::thread::scope(|s| {
+        let scene = s.spawn(|| travel::scene(a, b, &spots(p, (a.w, a.h))));
+        (pair::maps(a, b), scene.join())
+    });
+    match scene {
+        Ok(s) => maps.with(s),
+        Err(_) => maps,
+    }
 }
 
 fn ready_file(p: &Pics, size: (u32, u32)) -> PathBuf {
@@ -115,11 +143,12 @@ fn raw_mut<T: Copy>(v: &mut [T]) -> &mut [u8] {
 fn write(to: &Path, r: &Ready) -> std::io::Result<()> {
     let tmp = to.with_extension(format!("{}.tmp", std::process::id()));
     let m = &r.maps;
-    let head = [r.a.w, r.a.h, m.w, m.h, m.alike.to_bits(), m.turn as u32, m.plain as u32];
+    let head = [r.a.w, r.a.h, m.w, m.h, m.alike.to_bits(), m.turn as u32, m.plain as u32, m.scene.is_some() as u32];
     let write = || {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(MAGIC)?;
-        [raw(&head), &r.a.px, &r.b.px, raw(&m.arrive), raw(&m.relief), raw(&m.shift)].iter().try_for_each(|b| f.write_all(b))
+        let scene = m.scene.as_ref().map(|s| s.write()).unwrap_or_default();
+        [raw(&head), &r.a.px, &r.b.px, raw(&m.arrive), raw(&m.relief), raw(&m.shift), &scene].iter().try_for_each(|b| f.write_all(b))
     };
     let done = write().and_then(|_| std::fs::rename(&tmp, to));
     if done.is_err() {
@@ -128,16 +157,22 @@ fn write(to: &Path, r: &Ready) -> std::io::Result<()> {
     done
 }
 
-fn parse(f: &mut std::fs::File, size: (u32, u32)) -> std::io::Result<Ready> {
+/// `want`: also read what Travel needs, for a pair with this turn. It is big, and nothing else uses it.
+fn parse(f: &mut std::fs::File, size: (u32, u32), want: Option<Option<Turn>>) -> std::io::Result<Ready> {
     let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
-    let (mut magic, mut head) = ([0u8; 8], [0u32; 7]);
+    let (mut magic, mut head) = ([0u8; 8], [0u32; 8]);
     f.read_exact(&mut magic)?;
     f.read_exact(raw_mut(&mut head))?;
-    let [w, h, mw, mh, alike, best, plain] = head;
+    let [w, h, mw, mh, alike, best, plain, more] = head;
     let turn = |n: u32| Turn::ALL.get(n as usize).copied().ok_or_else(bad);
     let (px, spots) = (w as u64 * h as u64 * 4, mw as u64 * mh as u64);
     // Checked against the file before anything is set aside for it.
-    if &magic != MAGIC || (w, h) != size || spots == 0 || spots > 1 << 20 || f.metadata()?.len() != 36 + 2 * px + 24 * spots {
+    if &magic != MAGIC || (w, h) != size || spots == 0 || spots > 1 << 20 || !f32::from_bits(alike).is_finite() {
+        return Err(bad());
+    }
+    let (all, plain_part) = (f.metadata()?.len(), 40 + 2 * px + 24 * spots);
+    // The cut-outs are at most four channels of both, the backgrounds a quarter of both.
+    if all < plain_part || (more == 0) != (all == plain_part) || all > plain_part + 3 * px + (1 << 16) {
         return Err(bad());
     }
     let mut picture = || {
@@ -149,13 +184,30 @@ fn parse(f: &mut std::fs::File, size: (u32, u32)) -> std::io::Result<Ready> {
     f.read_exact(raw_mut(&mut arrive))?;
     f.read_exact(raw_mut(&mut relief))?;
     f.read_exact(raw_mut(&mut shift))?;
-    Ok(Ready { a, b, maps: Maps { w: mw, h: mh, arrive, relief, shift, alike: f32::from_bits(alike), turn: turn(best)?, plain: turn(plain)? } })
+    let wanted = want.is_none_or(|t| t == Some(Turn::Travel) || t.is_none() && best == Turn::Travel as u32);
+    let scene = if more > 0 && wanted {
+        let mut v = vec![];
+        f.read_to_end(&mut v)?;
+        Some(Box::new(Scene::read(&v).ok_or_else(bad)?))
+    } else {
+        None
+    };
+    Ok(Ready { a, b, maps: Maps { w: mw, h: mh, arrive, relief, shift, alike: f32::from_bits(alike), turn: turn(best)?, plain: turn(plain)?, scene } })
 }
 
 /// What was worked out before. A file that makes no sense is thrown away, so it gets worked out again.
 pub fn read(p: &Pics, size: (u32, u32)) -> Result<Ready> {
+    take(p, size, None)
+}
+
+/// The same with only what playing it takes.
+pub fn read_to_play(p: &Pics, size: (u32, u32)) -> Result<Ready> {
+    take(p, size, Some(p.turn))
+}
+
+fn take(p: &Pics, size: (u32, u32), want: Option<Option<Turn>>) -> Result<Ready> {
     let path = ready_file(p, size);
-    let r = std::fs::File::open(&path).and_then(|mut f| parse(&mut f, size));
+    let r = std::fs::File::open(&path).and_then(|mut f| parse(&mut f, size, want));
     if r.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
         log!("pictures: {} is damaged", path.display());
         let _ = std::fs::remove_file(&path);
@@ -170,7 +222,7 @@ pub fn prepare(p: &Pics, size: (u32, u32)) -> Result<Ready> {
     }
     let a = cut(p.a, size)?;
     let b = if p.a == p.b { a.clone() } else { cut(p.b, size)? };
-    let maps = pair::maps(&a, &b);
+    let maps = work_out(p, &a, &b);
     let r = Ready { a, b, maps };
     write(&ready_file(p, size), &r)?;
     clear_ready(p);
@@ -214,7 +266,7 @@ pub fn work(args: &[String]) -> Result<()> {
         let size = s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).filter(|s: &(u32, u32)| s.0 > 0 && s.1 > 0).ok_or(E_INVALIDARG)?;
         let t = win::now_ms();
         let r = prepare(&p, size)?;
-        log!("pictures: ready for {s} in {:.0} ms, alike {:.2}, {}", win::now_ms() - t, r.maps.alike, r.maps.play(p.turn).name());
+        log!("pictures: ready for {s} in {:.0} ms, alike {:.2}, trust {:.2}, {}", win::now_ms() - t, r.maps.alike, r.maps.scene.as_ref().map_or(0.0, |s| s.trust), r.maps.play(p.turn).name());
     }
     Ok(())
 }
@@ -334,7 +386,7 @@ mod tests {
         let _one = alone();
         let a = import(&made((640, 360), "a.png"), &[SCREEN]).unwrap().id;
         let b = import(&sample("wide-colours.png"), &[SCREEN]).unwrap().id;
-        let p = Pics { a: pic(a, 50), b: pic(b, 0), turn: Some(Turn::Silk) };
+        let p = Pics { a: pic(a, 50), b: pic(b, 0), turn: Some(Turn::Silk), marks: Default::default() };
         assert!(!is_ready(&p, &[SCREEN]));
         let new = prepare(&p, SCREEN).unwrap();
         assert!(is_ready(&p, &[SCREEN]) && !is_ready(&p, &[SCREEN, (300, 200)]));
@@ -348,8 +400,30 @@ mod tests {
         std::fs::write(&f, &all[..all.len() - 1]).unwrap();
         assert!(read(&p, SCREEN).is_err() && !f.exists());
         assert!(prepare(&p, SCREEN).is_ok() && f.exists());
+        // The pictures taken apart come back as they were, but only for who needs them.
+        let (one, two) = (new.maps.scene.as_ref().unwrap().write(), read(&p, SCREEN).unwrap().maps.scene.unwrap().write());
+        assert!(one == two);
+        assert!(read_to_play(&p, SCREEN).unwrap().maps.scene.is_none() && read_to_play(&Pics { turn: Some(Turn::Travel), ..p }, SCREEN).unwrap().maps.scene.is_some());
+        let mut bad = one.clone();
+        bad[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(Scene::read(&one).is_some() && Scene::read(&bad).is_none() && Scene::read(&one[..one.len() - 1]).is_none());
+        // A number that is none must not get to the choice of a transition.
+        let mut all = std::fs::read(&f).unwrap();
+        all[24..28].copy_from_slice(&f32::NAN.to_le_bytes());
+        std::fs::write(&f, &all).unwrap();
+        assert!(read(&p, SCREEN).is_err() && !f.exists());
+        // Files of 0.1.2 do not count as ready. They are made again, and the old ones go.
+        let old = dir().join(format!("ready-{}-{}-320x180.bin", p.a.text(), p.b.text()));
+        std::fs::write(&old, b"SeguePr1 and so on").unwrap();
+        assert!(!is_ready(&p, &[SCREEN]));
+        settings::change(|s| s.pair = Some(p));
+        assert!(prepare(&p, SCREEN).is_ok() && is_ready(&p, &[SCREEN]));
+        tidy();
+        assert!(!old.exists() && f.exists());
+        // What the user says about the things in them is other work.
+        assert!(!is_ready(&Pics { marks: [Some([500, 500, 400, 400]), None, None, None], ..p }, &[SCREEN]));
         // Another pair takes its place unless this one is in use.
-        let q = Pics { a: p.b, b: p.a, turn: None };
+        let q = Pics { a: p.b, b: p.a, turn: None, marks: Default::default() };
         settings::change(|s| s.pair = Some(p));
         prepare(&q, SCREEN).unwrap();
         assert!(is_ready(&p, &[SCREEN]) && is_ready(&q, &[SCREEN]));
@@ -358,7 +432,7 @@ mod tests {
         tidy();
         assert!(!is_ready(&p, &[SCREEN]) && is_ready(&q, &[SCREEN]));
         // Copies stay as long as anything uses them.
-        settings::change(|s| s.pair = Some(Pics { a: p.a, b: p.a, turn: None }));
+        settings::change(|s| s.pair = Some(Pics { a: p.a, b: p.a, turn: None, marks: Default::default() }));
         tidy();
         assert!(file(a).exists() && !file(b).exists() && !is_ready(&q, &[SCREEN]));
         std::fs::write(dir().join("mine.png"), "x").unwrap();
@@ -374,7 +448,7 @@ mod tests {
         let ids: Vec<u64> = [made((3, 2000), "o1.png"), made((1, 1), "o2.png"), sample("clear.png"), sample("grey.gif"), sample("turned.jpg")].iter().map(|p| import(p, &[SCREEN]).unwrap().id).collect();
         for a in &ids {
             for b in &ids {
-                let r = prepare(&Pics { a: pic(*a, 50), b: pic(*b, 50), turn: None }, SCREEN).unwrap();
+                let r = prepare(&Pics { a: pic(*a, 50), b: pic(*b, 50), turn: None, marks: Default::default() }, SCREEN).unwrap();
                 assert!((0.0..=1.0).contains(&r.maps.alike), "{}", r.maps.alike);
                 if a == b {
                     assert_eq!((r.maps.turn, r.maps.play(Some(Turn::Match))), (Turn::Rings, Turn::Rings));
@@ -394,7 +468,7 @@ mod tests {
         for soft in [false, true] {
             let g = crate::gfx::Gfx::new(unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap(), soft).unwrap();
             for turn in Turn::ALL.map(Some).into_iter().chain([None]) {
-                let p = Pics { a: pic(ids[0], 20), b: pic(ids[1], 70), turn };
+                let p = Pics { a: pic(ids[0], 20), b: pic(ids[1], 70), turn, marks: Default::default() };
                 let r = prepare(&p, SCREEN).unwrap();
                 g.load(&p, &r.a, &r.b, &r.maps).unwrap();
                 let paint = settings::Paint::pictures(p);
@@ -405,7 +479,7 @@ mod tests {
                 assert!(g.capture(SCREEN, &paint, &Engine::new(0.0, false, Daytime::Any).still()).unwrap() == r.b.px, "{turn:?} ends with the desktop picture");
             }
             g.keep(&[]);
-            assert!(!g.has(&Pics { a: pic(ids[0], 20), b: pic(ids[1], 70), turn: None }, SCREEN));
+            assert!(!g.has(&Pics { a: pic(ids[0], 20), b: pic(ids[1], 70), turn: None, marks: Default::default() }, SCREEN));
         }
     }
 

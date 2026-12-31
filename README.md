@@ -21,7 +21,7 @@ Segue is a small Windows 11 app that turns your lock screen into your desktop: u
 1. Open **Segue** from the Start menu and choose **My pictures**.
 2. Drop two pictures on the window, or press a slot to browse. The left one is for the lock screen, the right one for the desktop.
 3. Drag inside a slot to choose which part shows.
-4. Leave the transition on **Auto** or pick one: Melt, Ink, Silk, Ripple, Depth or Match. Match suits two pictures of the same scene, such as day and night.
+4. Leave the transition on **Auto** or pick one: Melt, Ink, Silk, Ripple, Depth, Match or Travel. Match suits two pictures of the same scene, such as day and night. Travel moves the things both pictures show, such as the Moon, to their new places; **Link things** shows what was found and lets you correct it.
 
 Segue keeps its own copies, so you can move or delete the originals. JPG, PNG, BMP, GIF and TIFF always work; WebP, HEIC and AVIF work if Windows can open them. Your pictures never leave your PC.
 

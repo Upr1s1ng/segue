@@ -1204,7 +1204,7 @@ fn pictures() {
 
         println!("new settings: another transition and other pictures");
         let at = log().len();
-        std::fs::write(log_dir().join("settings.txt"), format!("lock=false\nmine=true\nspeed=160\npair={}\n", pair(2, 1, "auto"))).unwrap();
+        std::fs::write(log_dir().join("settings.txt"), format!("lock=false\nmine=true\nspeed=160\npair={}\n", pair(2, 1, "travel"))).unwrap();
         s.send(WM_CMD, SETTINGS);
         expect(at, "pictures: ready for 640x480", 5000);
         expect(at, "style: ", 500);

@@ -907,7 +907,7 @@ impl App {
     fn stills(&mut self, sizes: &[(u32, u32)], p: &Paint, l: &Look) -> Result<Vec<Vec<u8>>> {
         if let Some(pics) = &p.pics {
             // Nothing to draw: at either end they are the user's own pixels.
-            return sizes.iter().map(|s| album::read(pics, *s).map(|r| if l.pose < 0.5 { r.a.px } else { r.b.px })).collect();
+            return sizes.iter().map(|s| album::read_to_play(pics, *s).map(|r| if l.pose < 0.5 { r.a.px } else { r.b.px })).collect();
         }
         let soft;
         let g = if self.safe {
@@ -1479,7 +1479,7 @@ impl Drop for App {
 fn supply(g: &Gfx, paint: &Paint, sizes: &[(u32, u32)]) -> Result<()> {
     let Some(p) = paint.pics else { return Ok(()) };
     for s in sizes.iter().filter(|s| !g.has(&p, **s)) {
-        let r = album::read(&p, *s)?;
+        let r = album::read_to_play(&p, *s)?;
         g.load(&p, &r.a, &r.b, &r.maps)?;
     }
     Ok(())

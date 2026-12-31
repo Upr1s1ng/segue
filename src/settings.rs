@@ -407,7 +407,7 @@ mod tests {
 
     #[test]
     fn a_pair_a_day_goes_round() {
-        let pair = |n: u64| Pics { a: Pic { id: n, pos: 50 }, b: Pic { id: n + 1, pos: 50 }, turn: None };
+        let pair = |n: u64| Pics { a: Pic { id: n, pos: 50 }, b: Pic { id: n + 1, pos: 50 }, turn: None, marks: Default::default() };
         let mut all = starters();
         assert_eq!(next_pair(&all, None), None);
         all.push(Preset { pair: Some(pair(1)), ..all[0].clone() });

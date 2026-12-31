@@ -2,6 +2,7 @@
 //! turn into the other along the light and shapes in both. No GPU here.
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use crate::travel::Scene;
 use std::path::Path;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -18,10 +19,12 @@ pub enum Turn {
     Depth,
     /// Only for two pictures of the same scene.
     Match,
+    /// Only if things in A were found again in B.
+    Travel,
 }
 
 impl Turn {
-    pub const ALL: [Self; 6] = [Self::Melt, Self::Bleed, Self::Silk, Self::Rings, Self::Depth, Self::Match];
+    pub const ALL: [Self; 7] = [Self::Melt, Self::Bleed, Self::Silk, Self::Rings, Self::Depth, Self::Match, Self::Travel];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -31,6 +34,7 @@ impl Turn {
             Self::Rings => "rings",
             Self::Depth => "depth",
             Self::Match => "match",
+            Self::Travel => "travel",
         }
     }
 }
@@ -54,6 +58,10 @@ impl Pic {
     }
 }
 
+/// "This goes to that", said by the user: a spot in A and one in B, x and y in thousandths of our copies.
+pub type Mark = [u16; 4];
+pub const MARKS: usize = 4;
+
 /// A = lock screen, B = desktop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pics {
@@ -61,17 +69,37 @@ pub struct Pics {
     pub b: Pic,
     /// None = whichever suits the two.
     pub turn: Option<Turn>,
+    /// For `Turn::Travel`. The empty ones come last.
+    pub marks: [Option<Mark>; MARKS],
 }
 
 impl Pics {
+    /// Without marks it reads as it did before there were any.
     pub fn text(&self) -> String {
-        format!("{} {} {}", self.a.text(), self.b.text(), self.turn.map_or("auto", Turn::name))
+        let marks = self.marks.iter().flatten().map(|m| m.map(|v| v.to_string()).join(",")).collect::<Vec<_>>().join(";");
+        format!("{} {} {}{}{marks}", self.a.text(), self.b.text(), self.turn.map_or("auto", Turn::name), if marks.is_empty() { "" } else { " " })
+    }
+
+    /// Whether both need the same things worked out.
+    pub fn same_work(&self, o: &Self) -> bool {
+        Self { turn: None, ..*self } == Self { turn: None, ..*o }
+    }
+
+    fn marks(s: &str) -> Option<[Option<Mark>; MARKS]> {
+        let mut out = [None; MARKS];
+        for (n, m) in s.split(';').enumerate() {
+            let v: Vec<u16> = m.split(',').map(|v| v.parse().ok().filter(|v| *v <= 1000)).collect::<Option<_>>()?;
+            *out.get_mut(n)? = Some(v.try_into().ok()?);
+        }
+        Some(out)
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         let v: Vec<&str> = s.split_whitespace().collect();
-        let [a, b, turn] = v[..] else { return None };
-        Some(Self { a: Pic::parse(a)?, b: Pic::parse(b)?, turn: Turn::ALL.into_iter().find(|t| t.name() == turn) })
+        let ([a, b, turn] | [a, b, turn, _]) = v[..] else { return None };
+        // Marks that make no sense are no reason to lose the pictures.
+        let marks = v.get(3).and_then(|m| Self::marks(m)).unwrap_or_default();
+        Some(Self { a: Pic::parse(a)?, b: Pic::parse(b)?, turn: Turn::ALL.into_iter().find(|t| t.name() == turn), marks })
     }
 }
 
@@ -231,22 +259,22 @@ fn ground(px: &mut [u8]) {
 
 /// One value per spot, on a grid much coarser than the screen.
 #[derive(Clone)]
-struct Map {
-    w: usize,
-    h: usize,
-    v: Vec<f32>,
+pub struct Map {
+    pub w: usize,
+    pub h: usize,
+    pub v: Vec<f32>,
 }
 
 impl Map {
-    fn new(w: usize, h: usize, f: impl Fn(usize, usize) -> f32) -> Self {
+    pub fn new(w: usize, h: usize, f: impl Fn(usize, usize) -> f32) -> Self {
         Self { w, h, v: (0..w * h).map(|i| f(i % w, i / w)).collect() }
     }
 
-    fn at(&self, x: i32, y: i32) -> f32 {
+    pub fn at(&self, x: i32, y: i32) -> f32 {
         self.v[y.clamp(0, self.h as i32 - 1) as usize * self.w + x.clamp(0, self.w as i32 - 1) as usize]
     }
 
-    fn smooth(&self, x: f32, y: f32) -> f32 {
+    pub fn smooth(&self, x: f32, y: f32) -> f32 {
         let (x, y) = (x.clamp(-1.0, self.w as f32), y.clamp(-1.0, self.h as f32));
         let (fx, fy) = (x - x.floor(), y - y.floor());
         let (x, y) = (x.floor() as i32, y.floor() as i32);
@@ -255,22 +283,24 @@ impl Map {
         top * (1.0 - fy) + low * fy
     }
 
-    fn each(&self, f: impl Fn(f32) -> f32) -> Self {
+    pub fn each(&self, f: impl Fn(f32) -> f32) -> Self {
         Self { v: self.v.iter().map(|v| f(*v)).collect(), ..*self }
     }
 
-    fn with(&self, o: &Self, f: impl Fn(f32, f32) -> f32) -> Self {
+    pub fn with(&self, o: &Self, f: impl Fn(f32, f32) -> f32) -> Self {
         Self { v: self.v.iter().zip(&o.v).map(|(a, b)| f(*a, *b)).collect(), ..*self }
     }
 
     /// Mean over a square of `r` spots each way, in time that does not depend on `r`.
-    fn mean(&self, r: usize) -> Self {
+    pub fn mean(&self, r: usize) -> Self {
         let line = |v: &[f32], n: usize, step: usize, out: &mut [f32]| {
             let get = |i: i64| v[i.clamp(0, n as i64 - 1) as usize * step] as f64;
             let r = r as i64;
             let mut s: f64 = (-r..=r).map(get).sum();
+            // The sum drifts by a hair. Unchecked, the mean of nothing but zeros can end up below zero.
+            let (lo, hi) = (0..n).map(|i| v[i * step]).fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v), h.max(v)));
             for i in 0..n {
-                out[i * step] = (s / (2 * r + 1) as f64) as f32;
+                out[i * step] = ((s / (2 * r + 1) as f64) as f32).max(lo).min(hi);
                 s += get(i as i64 + r + 1) - get(i as i64 - r);
             }
         };
@@ -286,12 +316,12 @@ impl Map {
     }
 
     /// Close to a Gaussian.
-    fn blur(&self, r: usize) -> Self {
+    pub fn blur(&self, r: usize) -> Self {
         self.mean(r).mean(r).mean(r)
     }
 
     /// Smooth inside shapes, but keep their outlines, which are taken from `by` (guided filter).
-    fn within(&self, by: &Self, r: usize, eps: f32) -> Self {
+    pub fn within(&self, by: &Self, r: usize, eps: f32) -> Self {
         let (mi, mp) = (by.mean(r), self.mean(r));
         let var = by.with(by, |a, b| a * b).mean(r).with(&mi, |a, m| a - m * m);
         let cov = by.with(self, |a, b| a * b).mean(r).with(&mi.with(&mp, |a, b| a * b), |a, b| a - b);
@@ -315,13 +345,13 @@ impl Map {
         self.each(|v| (v - lo) / (hi - lo).max(1e-6))
     }
 
-    fn average(&self) -> f32 {
+    pub fn average(&self) -> f32 {
         self.v.iter().sum::<f32>() / self.v.len() as f32
     }
 }
 
 /// Red, green and blue, as the eye steps through them, on a grid of `w` x `h`.
-fn planes(i: &Img, w: usize, h: usize) -> [Map; 3] {
+pub fn planes(i: &Img, w: usize, h: usize) -> [Map; 3] {
     let mut sum = vec![[0.0f32; 4]; w * h];
     for (n, p) in i.px.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (n % i.w as usize, n / i.w as usize);
@@ -332,7 +362,7 @@ fn planes(i: &Img, w: usize, h: usize) -> [Map; 3] {
     [0, 1, 2].map(|c| Map { w, h, v: sum.iter().map(|s| s[c] / s[3].max(1.0)).collect() })
 }
 
-fn light(p: &[Map; 3]) -> Map {
+pub fn light(p: &[Map; 3]) -> Map {
     p[0].with(&p[1], |r, g| 0.299 * r + 0.587 * g).with(&p[2], |a, b| a + 0.114 * b)
 }
 
@@ -382,7 +412,7 @@ fn spread(slow: &Map, from: &[(usize, f32)]) -> Map {
     t
 }
 
-fn hash(n: u32) -> f32 {
+pub fn hash(n: u32) -> f32 {
     let mut h = n.wrapping_mul(0x9E37_79B1);
     h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
     ((h ^ (h >> 13)) >> 8) as f32 / 16_777_216.0
@@ -415,14 +445,26 @@ pub struct Maps {
     /// What suits these two best, and what does if shapes are not to be moved.
     pub turn: Turn,
     pub plain: Turn,
+    /// The pictures taken apart. None = not looked at.
+    pub scene: Option<Box<Scene>>,
 }
 
 impl Maps {
+    /// Adds what Travel needs. It is chosen if things were surely found again, unless the whole scene is the same.
+    pub fn with(mut self, s: Scene) -> Self {
+        if self.plain != Turn::Rings && s.trust >= crate::travel::TRUSTED && (self.turn != Turn::Match || s.marked) {
+            self.turn = Turn::Travel;
+        }
+        self.scene = Some(Box::new(s));
+        self
+    }
+
     /// The one to play for what the user chose.
     pub fn play(&self, chosen: Option<Turn>) -> Turn {
         match chosen {
             None => self.turn,
-            Some(Turn::Match) if self.turn != Turn::Match => self.plain,
+            Some(Turn::Match) if self.alike <= MATCHED || self.plain == Turn::Rings => self.plain,
+            Some(Turn::Travel) if self.scene.is_none() || self.plain == Turn::Rings => self.plain,
             Some(t) => t,
         }
     }
@@ -480,8 +522,8 @@ pub fn maps(a: &Img, b: &Img) -> Maps {
     let (na, nb) = (nearness(&la, &ea), nearness(&lb, &eb));
     let first = na.with(&ra, |n, l| 0.8 * n + 0.2 * (1.0 - l)).blur(1).even();
     let (shift, alike) = follow(a, b, w, h);
-    let alike = alike.clamp(0.0, 1.0);
-    let mut m = Maps { w: w as u32, h: h as u32, arrive: pack([&ink, &melt, &silk, &na.blur(w / 24)]), relief: pack([&ra, &rb, &first, &nb.blur(w / 24)]), shift, alike, turn: Turn::Melt, plain: Turn::Melt };
+    let alike = alike.max(0.0).min(1.0); // unlike `clamp`, this turns what is not a number into 0
+    let mut m = Maps { w: w as u32, h: h as u32, arrive: pack([&ink, &melt, &silk, &na.blur(w / 24)]), relief: pack([&ra, &rb, &first, &nb.blur(w / 24)]), shift, alike, turn: Turn::Melt, plain: Turn::Melt, scene: None };
     (m.turn, m.plain) = suggest(alike, &pa, &pb, &ea);
     m
 }
@@ -630,4 +672,49 @@ fn suggest(alike: f32, a: &[Map; 3], b: &[Map; 3], ea: &Map) -> (Turn, Turn) {
         _ => Turn::Melt,
     };
     (if alike > MATCHED { Turn::Match } else { plain }, plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bright, uneven discs on pure black.
+    fn night(w: u32, h: u32, discs: &[(f32, f32, f32)]) -> Img {
+        let px = (0..w * h).flat_map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            // Fading towards the edge, as a lit ball does, so faint and strong outlines are close together.
+            let v = discs.iter().map(|d| (1.0 - (x - d.0).hypot(y - d.1) / d.2).max(0.0)).fold(0.0, f32::max);
+            let v = (v.sqrt() * (90.0 + 150.0 * hash(i / 3 + i / w / 3 * 977))) as u8;
+            [v, v, v, 255]
+        }).collect();
+        Img { w, h, px }
+    }
+
+    #[test]
+    fn marks_are_kept_and_old_lines_still_read() {
+        let old = "0000000000000001.50 0000000000000002.20 silk";
+        let p = Pics::parse(old).unwrap();
+        assert!(p.marks == [None; MARKS] && p.text() == old, "{}", p.text());
+        let q = Pics { marks: [Some([0, 10, 999, 1000]), Some([1, 2, 3, 4]), None, None], ..p };
+        assert_eq!(Pics::parse(&q.text()), Some(q));
+        assert!(!p.same_work(&q) && p.same_work(&Pics { turn: None, ..p }));
+        for bad in ["1,2,3", "1,2,3,1001", "x", "1,2,3,4;1,2,3,4;1,2,3,4;1,2,3,4;1,2,3,4", "nan,1,1,1"] {
+            assert_eq!(Pics::parse(&format!("{old} {bad}")), Some(p), "{bad}: the pictures stay");
+        }
+    }
+
+    /// Running sums drift by a hair, and a mean just below zero under a square root made `alike` not a number, so
+    /// Match never played for pictures with large black areas.
+    #[test]
+    fn black_areas_are_only_black() {
+        let m = Map::new(200, 40, |x, y| if x < 60 { (-40.0 * hash((y * 200 + x) as u32)).exp() } else { 0.0 });
+        for r in [1, 4, 12] {
+            assert!(m.mean(r).v.iter().all(|v| *v >= 0.0), "a mean is never below the smallest value, radius {r}");
+        }
+        let (a, b) = (night(640, 360, &[(320.0, 380.0, 300.0), (180.0, 100.0, 24.0)]), night(640, 360, &[(60.0, 300.0, 200.0), (430.0, 180.0, 60.0)]));
+        for (a, b) in [(&a, &b), (&b, &a), (&a, &a), (&night(640, 360, &[]), &b), (&b, &night(640, 360, &[]))] {
+            let m = maps(a, b);
+            assert!((0.0..=1.0).contains(&m.alike), "{}", m.alike);
+        }
+    }
 }

@@ -19,15 +19,18 @@ fn shader(src: &str, entry: PCSTR, target: PCSTR, file: &str) {
 fn main() {
     println!("cargo:rerun-if-changed=src/scene.hlsl");
     println!("cargo:rerun-if-changed=src/pictures.hlsl");
+    println!("cargo:rerun-if-changed=src/travel.hlsl");
     println!("cargo:rerun-if-changed=assets/segue.ico");
     println!("cargo:rerun-if-changed=build.rs");
     let read = |f: &str| std::fs::read_to_string(f).unwrap();
     let scene = read("src/scene.hlsl");
     let pictures = scene.clone() + &read("src/pictures.hlsl");
+    let travel = scene.clone() + &read("src/travel.hlsl");
     let of = |name: &str| std::ffi::CString::new(name).unwrap();
     let mut jobs = vec![(&scene, of("vs"), "vs".to_string()), (&scene, of("vs_blobs"), "vs_blobs".into())];
     jobs.extend(["ribbons", "blobs", "ink", "overlay"].map(|n| (&scene, of(&format!("ps_{n}")), n.into())));
     jobs.extend(["melt", "bleed", "silk", "rings", "depth", "match"].map(|n| (&pictures, of(&format!("ps_{n}")), n.into())));
+    jobs.push((&travel, of("ps_travel"), "travel".into()));
     // Each of the other styles is a file of its own on top of the common part.
     println!("cargo:rerun-if-changed=src/styles");
     let own: Vec<(String, String)> = std::fs::read_dir("src/styles")

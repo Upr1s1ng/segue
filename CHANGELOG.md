@@ -2,6 +2,13 @@
 
 Newest first.
 
+## 0.1.3
+
+- New transition for your own two pictures: Travel. Things both pictures show, such as the Moon or a person, move from their old place to the new one, as if a camera moved. Auto picks it when the things were clearly found in both pictures
+- "Link things" under the preview shows what was found. If something is wrong or missing, drag from a thing in one picture to the same thing in the other
+- Fixed: Match never played for pictures with large black areas
+- Your pictures are prepared again once after this update
+
 ## 0.1.2
 
 - Fixed: wallpapers stopped reacting to music a few seconds after it started

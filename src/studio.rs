@@ -139,7 +139,7 @@ fn show(p: &Pics, size: Size) -> Result<Shown> {
     let real = first.ok_or(E_FAIL)?;
     // Cut again rather than shrunk, because the preview may have another shape than the screen.
     let (a, b) = (album::cut(p.a, size)?, album::cut(p.b, size)?);
-    let maps = if alike_in_shape(sizes[0], size) { real } else { Maps { turn: real.turn, plain: real.plain, ..pair::maps(&a, &b) } };
+    let maps = if alike_in_shape(sizes[0], size) { real } else { Maps { turn: real.turn, plain: real.plain, ..album::work_out(p, &a, &b) } };
     log!("settings: pictures {} ready, alike {:.2}, {}", p.text(), maps.alike, maps.play(p.turn).name());
     Ok(Shown { pics: *p, a, b, maps })
 }

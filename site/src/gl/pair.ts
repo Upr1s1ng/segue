@@ -46,8 +46,11 @@ class Grid {
       const get = (i: number) => from[start + clamp(i, 0, n - 1) * step];
       let s = 0;
       for (let i = -r; i <= r; i++) s += get(i);
+      // The sum drifts by a hair. Unchecked, the mean of nothing but zeros can end up below zero.
+      let lo = Infinity, hi = -Infinity;
+      for (let i = 0; i < n; i++) { lo = Math.min(lo, get(i)); hi = Math.max(hi, get(i)); }
       for (let i = 0; i < n; i++) {
-        to[start + i * step] = s / (2 * r + 1);
+        to[start + i * step] = clamp(s / (2 * r + 1), lo, hi);
         s += get(i + r + 1) - get(i - r);
       }
     };

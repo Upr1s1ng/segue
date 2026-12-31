@@ -227,7 +227,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
     }
     fn GetPatternProvider(&self, p: UIA_PATTERN_ID) -> Result<IUnknown> {
         let fits = match self.item()?.kind {
-            Kind::Button { .. } | Kind::Icon(_) | Kind::Swatch(_) | Kind::Slot => p == UIA_InvokePatternId,
+            Kind::Button { .. } | Kind::Icon(_) | Kind::Swatch(_) | Kind::Slot | Kind::Ground | Kind::Spot(_) => p == UIA_InvokePatternId,
             Kind::Tile { .. } if matches!(self.0, Id::Save | Id::Library) => p == UIA_InvokePatternId,
             Kind::Tile { .. } => p == UIA_SelectionItemPatternId || p == UIA_InvokePatternId,
             Kind::Choice(_) => p == UIA_SelectionItemPatternId || p == UIA_InvokePatternId,

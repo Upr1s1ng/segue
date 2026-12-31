@@ -4,6 +4,7 @@ use crate::log;
 use crate::pair::{Img, Maps, Pics, Turn};
 use crate::palette::linear;
 use crate::settings::{Paint, Style};
+use crate::travel::{self, Path};
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use windows::core::*;
@@ -82,11 +83,13 @@ pub struct Gfx {
     styles: RefCell<[Option<Program>; Style::ALL.len()]>,
     ps_overlay: ID3D11PixelShader,
     cb: ID3D11Buffer,
+    /// Where everything is in this frame, for `Turn::Travel`.
+    stage: ID3D11Buffer,
     smp: ID3D11SamplerState,
     blend: ID3D11BlendState,
     clock: Clock,
     /// In the order of `Turn::ALL`
-    turns: [ID3D11PixelShader; 6],
+    turns: [ID3D11PixelShader; Turn::ALL.len()],
     /// Only while something moves: at rest the pictures are where they are shown and nowhere else.
     pairs: RefCell<Vec<Pair>>,
 }
@@ -112,7 +115,9 @@ struct Pair {
     size: (u32, u32),
     turn: Turn,
     a: ID3D11ShaderResourceView,
-    rest: [Option<ID3D11ShaderResourceView>; 4],
+    /// From slot 2 on, whatever the shader of this turn reads.
+    rest: Vec<Option<ID3D11ShaderResourceView>>,
+    path: Option<Path>,
 }
 
 /// Times one frame on the GPU itself, and tells when the GPU is through with it.
@@ -280,7 +285,7 @@ impl Gfx {
             let factory = dxgi.GetAdapter()?.GetParent()?;
             let dcomp = DCompositionCreateDevice(&dxgi.cast::<IDXGIDevice>()?)?;
 
-            let (mut vs, mut over, mut cb, mut smp, mut blend) = (None, None, None, None, None);
+            let (mut vs, mut over, mut cb, mut stage, mut smp, mut blend) = (None, None, None, None, None, None);
             dev.CreateVertexShader(include_bytes!(concat!(env!("OUT_DIR"), "/vs.cso")), None, Some(&mut vs))?;
             dev.CreatePixelShader(include_bytes!(concat!(env!("OUT_DIR"), "/overlay.cso")), None, Some(&mut over))?;
             let turn = |code: &[u8]| {
@@ -295,6 +300,7 @@ impl Gfx {
                 turn(include_bytes!(concat!(env!("OUT_DIR"), "/rings.cso")))?,
                 turn(include_bytes!(concat!(env!("OUT_DIR"), "/depth.cso")))?,
                 turn(include_bytes!(concat!(env!("OUT_DIR"), "/match.cso")))?,
+                turn(include_bytes!(concat!(env!("OUT_DIR"), "/travel.cso")))?,
             ];
             let bd = D3D11_BUFFER_DESC {
                 ByteWidth: size_of::<Params>() as u32,
@@ -303,6 +309,7 @@ impl Gfx {
                 ..Default::default()
             };
             dev.CreateBuffer(&bd, None, Some(&mut cb))?;
+            dev.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: size_of::<travel::Frame>() as u32, ..bd }, None, Some(&mut stage))?;
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_MIRROR,
@@ -335,6 +342,7 @@ impl Gfx {
                 pairs: RefCell::new(vec![]),
                 ps_overlay: made(over)?,
                 cb: made(cb)?,
+                stage: made(stage)?,
                 smp: made(smp)?,
                 blend: made(blend)?,
                 clock: Clock::new(&dev)?,
@@ -370,19 +378,20 @@ impl Gfx {
         let mut all = self.pairs.borrow_mut();
         // Two monitors of different shape may suit different turns, but they play the same one.
         let turn = all.iter().find(|p| p.pics == *pics).map_or(m.play(pics.turn), |p| p.turn);
-        let new = Pair {
-            pics: *pics,
-            size: (a.w, a.h),
-            turn,
-            a: self.picture(a)?,
-            rest: [
-                Some(self.picture(b)?),
-                Some(self.fixed(m.w, m.h, DXGI_FORMAT_R16G16B16A16_UNORM, &[bytes(&m.arrive)])?),
-                Some(self.fixed(m.w, m.h, DXGI_FORMAT_R16G16B16A16_UNORM, &[bytes(&m.relief)])?),
-                Some(self.fixed(m.w, m.h, DXGI_FORMAT_R16G16B16A16_SNORM, &[bytes(&m.shift)])?),
+        let desk = self.picture(b)?;
+        let scene = m.scene.as_ref().filter(|_| turn == Turn::Travel);
+        // On a screen of another shape the things may not have been found again.
+        let turn = if turn == Turn::Travel && scene.is_none() { m.plain } else { turn };
+        let rest = match scene {
+            Some(s) => vec![self.cutout(&s.a)?, self.cutout(&s.b)?, self.picture(&s.a.back)?, self.picture(&s.b.back)?, desk],
+            None => vec![
+                desk,
+                self.fixed(m.w, m.h, DXGI_FORMAT_R16G16B16A16_UNORM, &[bytes(&m.arrive)])?,
+                self.fixed(m.w, m.h, DXGI_FORMAT_R16G16B16A16_UNORM, &[bytes(&m.relief)])?,
+                self.fixed(m.w, m.h, DXGI_FORMAT_R16G16B16A16_SNORM, &[bytes(&m.shift)])?,
             ],
         };
-        all.push(new);
+        all.push(Pair { pics: *pics, size: (a.w, a.h), turn, a: self.picture(a)?, rest: rest.into_iter().map(Some).collect(), path: scene.map(|s| s.path.clone()) });
         Ok(())
     }
 
@@ -395,10 +404,18 @@ impl Gfx {
         self.pairs.borrow_mut().retain(|p| pics.contains(&p.pics));
     }
 
-    /// With smaller copies made on the processor: see `shoot` for why never by the driver.
+    fn cutout(&self, s: &travel::Side) -> Result<ID3D11ShaderResourceView> {
+        self.mipped(s.w, s.h, DXGI_FORMAT_R8G8B8A8_UNORM, bytes(&s.cut))
+    }
+
     fn picture(&self, i: &Img) -> Result<ID3D11ShaderResourceView> {
-        let mut levels = vec![i.px.clone()];
-        let (mut w, mut h) = (i.w as usize, i.h as usize);
+        self.mipped(i.w, i.h, DXGI_FORMAT_B8G8R8A8_UNORM, &i.px)
+    }
+
+    /// With smaller copies made on the processor: see `shoot` for why never by the driver.
+    fn mipped(&self, pw: u32, ph: u32, format: DXGI_FORMAT, px: &[u8]) -> Result<ID3D11ShaderResourceView> {
+        let mut levels = vec![px.to_vec()];
+        let (mut w, mut h) = (pw as usize, ph as usize);
         while w > 1 || h > 1 {
             let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
             let big = &levels[levels.len() - 1];
@@ -414,7 +431,7 @@ impl Gfx {
             levels.push(px);
             (w, h) = (nw, nh);
         }
-        self.fixed(i.w, i.h, DXGI_FORMAT_B8G8R8A8_UNORM, &levels.iter().map(|l| l.as_slice()).collect::<Vec<_>>())
+        self.fixed(pw, ph, format, &levels.iter().map(|l| l.as_slice()).collect::<Vec<_>>())
     }
 
     /// A texture that never changes, one slice of bytes per mip level.
@@ -713,9 +730,16 @@ impl Gfx {
             let all = self.pairs.borrow();
             match p.pics.and_then(|p| all.iter().filter(|q| q.pics == p).min_by_key(fit)) {
                 Some(pair) => {
-                    unsafe { self.ctx.PSSetShaderResources(2, Some(&pair.rest)) };
+                    unsafe {
+                        self.ctx.PSSetShaderResources(2, Some(&pair.rest));
+                        if let Some(p) = &pair.path {
+                            let f = p.frame(l.pose, pair.size);
+                            self.ctx.UpdateSubresource(&self.stage, 0, None, &f as *const _ as _, 0, 0);
+                            self.ctx.PSSetConstantBuffers(1, Some(&[Some(self.stage.clone())]));
+                        }
+                    }
                     self.pass(to, size, (&self.vs, &self.turns[pair.turn as usize]), Some(&pair.a), params);
-                    unsafe { self.ctx.PSSetShaderResources(2, Some(&[None, None, None, None])) };
+                    unsafe { self.ctx.PSSetShaderResources(2, Some(&[const { None }; 5])) };
                 }
                 None => match self.program(p.style) {
                     Ok(s) => self.pass(to, size, (s.vs.as_ref().unwrap_or(&self.vs), &s.ps), None, params),
@@ -1177,13 +1201,13 @@ mod tests {
         };
         let a = draw(&|x, y| if y > 0.55 + 0.1 * (x * 9.0).sin() { [0.1, 0.3 + 0.3 * x, 0.2] } else { [0.6 + 0.3 * y, 0.8, 0.9 - 0.2 * x] });
         let b = draw(&|x, y| if (x - 0.6).hypot(y - 0.4) < 0.25 { [0.95, 0.5 * y, 0.2] } else { [0.05, 0.04 + 0.1 * y, 0.15] });
-        let m = crate::pair::maps(&a, &b);
+        let m = crate::pair::maps(&a, &b).with(travel::scene(&a, &b, &[]));
         (a, b, m)
     }
 
     fn pictures(t: Turn) -> Paint {
         let pic = crate::pair::Pic { id: 1, pos: 50 };
-        Paint::pictures(Pics { a: pic, b: pic, turn: Some(t) })
+        Paint::pictures(Pics { a: pic, b: pic, turn: Some(t), marks: Default::default() })
     }
 
     /// Every turn, also where the maps advise against it.
@@ -1260,6 +1284,223 @@ mod tests {
                 line += &format!("  {mid:5.2} ({top:5.2})");
             }
             println!("{:<6} ms at 350, 550, 750, 1050 ms, worst in brackets:{line}", t.name());
+        }
+    }
+
+    /// Travel as the app draws it, in full and Gentle, with two large discs and with the parts of an ordinary picture.
+    #[test]
+    #[ignore = "measures, about 5 s"]
+    fn cost_of_travel() {
+        let g = gfx();
+        let size = (1920, 1080);
+        let [a, b] = moon_and_earth(size);
+        let sky = crate::pair::maps(&a, &b).with(travel::scene(&a, &b, &[]));
+        let (c, d, land) = two(size);
+        let (_t, desk) = g.texture(size.0, size.1, 1).unwrap();
+        let film = g.film(size.0, size.1).unwrap();
+        timed(&g, 15, || g.scene(&desk, size, &own(Style::Ink), None, &Look::lock(Daytime::Day)));
+        for (name, a, b, m) in [("Moon", &a, &b, sky), ("hills", &c, &d, land)] {
+            g.keep(&[]);
+            g.load(&pictures(Turn::Travel).pics.unwrap(), a, b, &Maps { turn: Turn::Travel, ..m }).unwrap();
+            for (how, q) in [("full", Quality::FULL), ("Gentle", Quality { scale: 0.6, light: true, exact: false })] {
+                let (mut e, mut at, mut line) = (unlocked(Daytime::Any, Daytime::Any), 0, String::new());
+                for ms in [400, 550, 700, 900, 1100, 1400] {
+                    run(&mut e, at, ms);
+                    at = ms;
+                    let v = e.view();
+                    let l = v.overlay.unwrap_or(v.desktop);
+                    let (mid, top) = timed(&g, 10, || {
+                        film.holds.set(None);
+                        g.shoot(&film, &pictures(Turn::Travel), None, &l, q);
+                        g.develop(&film, &desk, 1.0);
+                    });
+                    line += &format!("  {mid:5.2} ({top:5.2})");
+                }
+                println!("{name:<6} {how:<7} ms at 400, 550, 700, 900, 1100, 1400 ms, worst in brackets:{line}");
+            }
+        }
+    }
+
+    /// A grey Moon with a blue crescent Earth behind it, and the same two from elsewhere: larger, moved and rolled.
+    fn moon_and_earth(size: (u32, u32)) -> [Img; 2] {
+        // Middle and radius in heights, and how far it is rolled.
+        let draw = |moon: [f32; 3], earth: [f32; 3], roll: f32| {
+            let px = (0..size.0 * size.1).flat_map(|i| {
+                let (x, y) = (((i % size.0) as f32 + 0.5) / size.1 as f32, ((i / size.0) as f32 + 0.5) / size.1 as f32);
+                let on = |[cx, cy, r]: [f32; 3]| {
+                    let (dx, dy) = ((x - cx) / r, (y - cy) / r);
+                    let edge = ((1.0 - dx.hypot(dy)) * r * size.1 as f32 + 0.5).clamp(0.0, 1.0);
+                    (dx * roll.cos() + dy * roll.sin(), dy * roll.cos() - dx * roll.sin(), edge)
+                };
+                let (u, v, m) = on(moon);
+                let spots = (u * 23.0).sin() * (v * 19.0 + 2.0 * (u * 7.0).cos()).sin() + 0.6 * (u * 51.0 + v * 13.0).sin() * (v * 47.0).cos();
+                let grey = 0.36 + 0.09 * spots;
+                let (u, v, e) = on(earth);
+                // Lit from one side.
+                let lit = ((u * 0.3 - v * 0.95 - 0.25) * 6.0).clamp(0.0, 1.0) * e;
+                let blue = [0.25, 0.5, 0.95].map(|c| c * lit * (0.85 + 0.15 * (u * 9.0 + v * 4.0).sin()));
+                let c: [f32; 3] = std::array::from_fn(|k| blue[k] * (1.0 - m) + grey * m);
+                [c[2], c[1], c[0], 1.0].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+            }).collect();
+            Img { w: size.0, h: size.1, px }
+        };
+        [draw([0.89, 1.06, 0.86], [0.51, 0.284, 0.063], 0.0), draw([-1.241, 1.784, 2.202], [1.194, 0.506, 0.161], 1.536)]
+    }
+
+    /// Sizes of the separate patches of pixels that pass, largest first, without specks.
+    fn patches(px: &[u8], w: usize, is: impl Fn(&[u8]) -> bool) -> Vec<usize> {
+        let mut todo: Vec<bool> = px.chunks(4).map(is).collect();
+        let mut v = vec![];
+        for n in 0..todo.len() {
+            let (mut list, mut size) = (vec![n], 0);
+            while let Some(i) = list.pop() {
+                if std::mem::take(&mut todo[i]) {
+                    size += 1;
+                    let x = i % w;
+                    list.extend([(x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (i >= w, i.wrapping_sub(w)), (i + w < todo.len(), i + w)].iter().filter(|(ok, _)| *ok).map(|(_, i)| *i));
+                }
+            }
+            if size > 12 {
+                v.push(size);
+            }
+        }
+        v.sort_by(|a, b| b.cmp(a));
+        v
+    }
+
+    /// Every frame of a slow unlock, by how far it is.
+    fn frames(g: &Gfx, size: (u32, u32), n: usize) -> Vec<Vec<u8>> {
+        (0..=n).map(|i| g.capture(size, &pictures(Turn::Travel), &Look { pose: i as f32 / n as f32, ..unlocked(Daytime::Any, Daytime::Any).view().desktop }).unwrap()).collect()
+    }
+
+    #[test]
+    fn there_is_one_moon_and_one_earth_in_every_frame() {
+        let size = (960, 540);
+        let [a, b] = moon_and_earth(size);
+        let m = crate::pair::maps(&a, &b).with(travel::scene(&a, &b, &[]));
+        let s = m.scene.as_ref().unwrap();
+        assert!(m.turn == Turn::Travel && s.ties.len() == 2, "Auto trusts it: {:.2}, {:?}", s.trust, s.found);
+        for soft in [false, true] {
+            let g = make(soft);
+            g.load(&pictures(Turn::Travel).pics.unwrap(), &a, &b, &m).unwrap();
+            let all = frames(&g, size, if soft { 12 } else { 60 });
+            let mut last = 0;
+            for (i, px) in all.iter().enumerate() {
+                let earth = patches(px, size.0 as usize, |p| p[0] as i32 > p[2] as i32 + 40);
+                let moon = patches(px, size.0 as usize, |p| p[2] > 45 && (p[0] as i32) < p[2] as i32 + 25);
+                assert_eq!((earth.len(), moon.len()), (1, 1), "frame {i}: Earths {earth:?}, Moons {moon:?}");
+                assert!(earth[0] * 10 >= last * 9, "frame {i}: Earth only grows, {last} {}", earth[0]);
+                last = earth[0];
+            }
+        }
+    }
+
+    /// Over a bright background a hole would be dark, and a badly cut thing would have an edge harder than any in the pictures.
+    #[test]
+    fn nothing_is_torn_open() {
+        let size = (960, 540);
+        let draw = |ball: [f32; 3], light: f32| {
+            let px = (0..size.0 * size.1).flat_map(|i| {
+                let (x, y) = ((i % size.0) as f32 / size.1 as f32, (i / size.0) as f32 / size.1 as f32);
+                let (u, v) = ((x - ball[0]) / ball[2], (y - ball[1]) / ball[2]);
+                let on = ((1.0 - u.hypot(v)) * ball[2] * size.1 as f32 / 2.0 + 0.5).clamp(0.0, 1.0);
+                let back = [0.62 + 0.2 * y, 0.78 + 0.1 * y, 0.95 - 0.1 * y].map(|c| c * light);
+                let red = [0.9, 0.5 + 0.1 * (u * 8.0).sin(), 0.42 + 0.08 * (v * 9.0).cos()];
+                let c: [f32; 3] = std::array::from_fn(|k| back[k] + (red[k] - back[k]) * on);
+                [c[2], c[1], c[0], 1.0].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+            }).collect();
+            Img { w: size.0, h: size.1, px }
+        };
+        let (a, b) = (draw([0.5, 0.6, 0.16], 1.0), draw([1.2, 0.45, 0.27], 0.9));
+        let s = travel::scene(&a, &b, &[]);
+        assert_eq!(s.ties.len(), 1, "{:?}", s.found);
+        let m = crate::pair::maps(&a, &b).with(s);
+        let g = gfx();
+        g.load(&pictures(Turn::Travel).pics.unwrap(), &a, &b, &m).unwrap();
+        let dark = |px: &[u8]| px.chunks(4).map(|p| p[0].min(p[1]).min(p[2])).min().unwrap();
+        let hard = |px: &[u8]| {
+            let w = size.0 as usize * 4;
+            (0..px.len() - w - 4).filter(|i| i % 4 < 3 && i % w < w - 4).map(|i| px[i].abs_diff(px[i + 4]).max(px[i].abs_diff(px[i + w]))).max().unwrap()
+        };
+        let floor = dark(&a.px).min(dark(&b.px));
+        let all = frames(&g, size, 40);
+        for (i, px) in all.iter().enumerate() {
+            assert!(dark(px) as i32 >= floor as i32 - 8, "frame {i}: a hole, {} below {floor}", dark(px));
+            // From the ball straight to the sky is up to 131.
+            assert!(hard(px) < 118, "frame {i}: an edge of {} without anything in between", hard(px));
+        }
+    }
+
+    /// Travel on pairs of pictures, one sheet each: `PAIRS=a|b;a|b`, `NAMES=x;y`, `SHEETS=dir`, `COLS=n`, `AT=ms,ms`.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn travel_sheets() {
+        let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
+        let g = gfx();
+        let size = (1920u32, 1080u32);
+        let out = std::path::PathBuf::from(env("SHEETS", "out/travel"));
+        let (_keep, rtv) = g.texture(size.0, size.1, 1).unwrap();
+        let film = g.film(size.0, size.1).unwrap();
+        let names = env("NAMES", "");
+        for (n, pair) in env("PAIRS", "design/moon-earth/lock.jpg|design/moon-earth/desktop.jpg").split(';').enumerate() {
+            let (a, b) = pair.split_once('|').unwrap();
+            let read = |p: &str| crate::pair::load(std::path::Path::new(p), size, (0.5, 0.5)).unwrap();
+            let (a, b) = (read(a), read(b));
+            let t = std::time::Instant::now();
+            let marks: Vec<[f32; 4]> = env("MARKS", "").split(';').nth(n).unwrap_or("").split('+').filter(|s| !s.is_empty()).map(|m| { let v: Vec<f32> = m.split(',').map(|v| v.parse().unwrap()).collect(); [v[0], v[1], v[2], v[3]] }).collect();
+            let s = travel::scene(&a, &b, &marks);
+            println!("pair {n}: taken apart in {} ms, trust {:.2}, sure {:.2?} {:.2?}", t.elapsed().as_millis(), s.trust, s.a.sure, s.b.sure);
+            for (w, t) in [("a", &s.a), ("b", &s.b)] {
+                println!("  {w}: {:?}", t.things);
+                if !env("PARTS", "").is_empty() {
+                    let opaque: Vec<u8> = t.back.px.chunks(4).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+                    crate::palette::save_png(&out.join(format!("{n}-{w}-back.png")), t.back.w, t.back.h, &opaque).unwrap();
+                    let i = if w == "a" { &a } else { &b };
+                    // Each thing in a colour of its own over the dimmed picture.
+                    let tint = [[80.0, 80.0, 255.0], [80.0, 255.0, 80.0], [255.0, 120.0, 60.0], [60.0, 220.0, 255.0]];
+                    let cut: Vec<u8> = i.px.chunks(4).zip(&t.cut).flat_map(|(p, c)| {
+                        let q: [f32; 3] = std::array::from_fn(|k| p[k] as f32 * 0.55 + (0..4).map(|t| c[t] as f32 / 255.0 * 0.45 * tint[t][k]).sum::<f32>());
+                        [q[0] as u8, q[1] as u8, q[2] as u8, 255]
+                    }).collect();
+                    crate::palette::save_png(&out.join(format!("{n}-{w}-cut.png")), i.w, i.h, &cut).unwrap();
+                }
+            }
+            s.path.cast.iter().for_each(|k| println!("  {k:?}"));
+            let mut m = crate::pair::maps(&a, &b);
+            println!("pair {n}: alike {:.2}, else {}", m.alike, m.turn.name());
+            m.scene = Some(Box::new(s));
+            m.turn = Turn::Travel;
+            g.keep(&[]);
+            g.load(&pictures(Turn::Travel).pics.unwrap(), &a, &b, &m).unwrap();
+            let paint = pictures(Turn::Travel);
+            let at: Vec<u32> = env("AT", "340,480,560,640,720,800,880,960,1050,1150,1300,1500,1750,2100,5500").split(',').map(|v| v.parse().unwrap()).collect();
+            let cols: usize = env("COLS", "3").parse().unwrap();
+            let k = env("K", "3").parse::<usize>().unwrap();
+            let (sw, sh) = (size.0 as usize / k, size.1 as usize / k);
+            let rows = at.len().div_ceil(cols);
+            let mut sheet = vec![255u8; sw * cols * sh * rows * 4];
+            let (mut e, mut last) = (unlocked(Daytime::Any, Daytime::Any), 0);
+            for (j, ms) in at.iter().enumerate() {
+                run(&mut e, last, *ms);
+                last = *ms;
+                let v = e.view();
+                let l = Look { alpha: 1.0, ..v.overlay.unwrap_or(v.desktop) };
+                g.shoot(&film, &paint, None, &l, Quality::FULL);
+                g.develop(&film, &rtv, 1.0);
+                let px = g.read(&_keep, size).unwrap();
+                for y in 0..sh {
+                    for x in 0..sw {
+                        for c in 0..3 {
+                            let s: u32 = (0..k * k).map(|q| px[((y * k + q / k) * size.0 as usize + x * k + q % k) * 4 + c] as u32).sum();
+                            sheet[((j / cols * sh + y) * sw * cols + j % cols * sw + x) * 4 + c] = (s / (k * k) as u32) as u8;
+                        }
+                    }
+                }
+                print!(" {ms}:{:.2}", l.pose);
+            }
+            println!();
+            let name = names.split(';').nth(n).filter(|s| !s.is_empty()).map_or(format!("pair{n}"), |s| s.to_string());
+            crate::palette::save_png(&out.join(format!("{name}.png")), (sw * cols) as u32, (sh * rows) as u32, &sheet).unwrap();
         }
     }
 

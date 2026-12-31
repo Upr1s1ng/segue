@@ -136,6 +136,10 @@ impl Canvas {
         unsafe { self.dc.DrawRoundedRectangle(&round(r.inset(width / 2.0), radius), self.paint(c), width, None) };
     }
 
+    pub fn line(&self, a: (f32, f32), b: (f32, f32), width: f32, c: Color) {
+        unsafe { self.dc.DrawLine(Vector2 { X: a.0, Y: a.1 }, Vector2 { X: b.0, Y: b.1 }, self.paint(c), width, None) };
+    }
+
     pub fn dot(&self, x: f32, y: f32, radius: f32, c: Color) {
         let e = D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: radius, radiusY: radius };
         unsafe { self.dc.FillEllipse(&e, self.paint(c)) };
