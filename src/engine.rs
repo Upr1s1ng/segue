@@ -21,11 +21,14 @@ const SURGE: f64 = 420.0;
 const SURGE_STILL: f64 = 230.0;
 const DRIFT: f64 = 900.0;
 const TONE: f64 = 1500.0;
-const BEAT: f64 = 110.0;
+/// A beat is there at once and fades slowly.
+const BEAT: (f64, f64) = (35.0, 130.0);
 /// How far one reaction pushes the fluid.
 const KICK: f64 = 1.2;
 /// Clock units per ms while music plays.
-const FLOW: f64 = 0.30 / 1000.0;
+const FLOW: f64 = 0.24 / 1000.0;
+/// How much faster it is on a full beat.
+const SWELL: f64 = 3.5;
 /// A change of style or colours fades over this long.
 const SWAP: f64 = 900.0;
 const PULSE: f64 = 2600.0;
@@ -573,7 +576,7 @@ impl Engine {
         if !self.playing() {
             self.motion = self.next;
         }
-        let Motion { speed, .. } = self.motion;
+        let Motion { speed, power, .. } = self.motion;
 
         if let Phase::Play { kind, t0, dismissed, started } = &mut self.phase {
             let (kind, t, dismissed) = (*kind, now - *t0, *dismissed);
@@ -600,7 +603,10 @@ impl Engine {
         }
         let flowing = self.flowing();
         if flowing && !self.playing() {
-            self.goal += FLOW * speed * (1.0 + 0.6 * self.beat.x) * dt;
+            // The beat pushes directly. By way of the goal it would be smoothed away.
+            let push = FLOW * speed * SWELL * (self.beat.x * power).clamp(0.0, 2.0) * dt;
+            self.goal += FLOW * speed * dt + push;
+            self.clock.x += push;
             self.tau = self.tau.max(DRIFT / speed);
         }
         self.clock.step(self.goal, self.tau, dt);
@@ -613,7 +619,8 @@ impl Engine {
         for (s, g) in self.tone.iter_mut().zip(goal) {
             s.step(g, tau, dt);
         }
-        self.beat.step(if flowing { self.loud } else { 0.0 }, BEAT, dt);
+        let loud = if flowing { self.loud } else { 0.0 };
+        self.beat.step(loud, if loud > self.beat.x { BEAT.0 } else { BEAT.1 }, dt);
         self.pulse = self.pulse.map(|(p, age)| (p, age + dt * speed)).filter(|(_, age)| *age < PULSE);
         self.swap = self.swap.map(|age| age + dt).filter(|age| *age < SWAP);
     }
@@ -1154,6 +1161,25 @@ mod tests {
         run(&mut e, 61_000.0, 80_000.0, |_, _| {});
         assert!(!e.moving());
         assert_eq!(e.view().desktop.beat, 0.0);
+    }
+
+    #[test]
+    fn a_beat_is_seen_at_once() {
+        let mut e = engine();
+        e.on(Event::Music { on: true, flow: true }, 0.0);
+        run(&mut e, 0.0, 20_000.0, |_, _| {});
+        let way = |e: &mut Engine, loud: f64, from: f64, ms: f64| {
+            e.on(Event::Loudness(loud), from);
+            let was = e.view().desktop.clock;
+            run(e, from, from + ms, |_, _| {});
+            (e.view().desktop.clock - was) as f64 / ms
+        };
+        let calm = way(&mut e, 0.0, 20_000.0, 1000.0);
+        let hit = way(&mut e, 1.0, 21_000.0, 150.0);
+        assert!(e.view().desktop.beat > 0.9, "{}", e.view().desktop.beat);
+        assert!(hit > 2.0 * calm, "{hit} {calm}");
+        way(&mut e, 0.0, 21_150.0, 350.0);
+        assert!(e.view().desktop.beat < 0.35, "gone before the next: {}", e.view().desktop.beat);
     }
 
     #[test]

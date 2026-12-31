@@ -1,6 +1,11 @@
 # Privacy
 
-Segue never goes online. It has no account, no telemetry, no crash reports and no update check. Links in Windows or on GitHub open in your browser only when you press them.
+Segue has no account, no telemetry and no crash reports. It goes online for one thing only, updates, and only in these cases:
+
+- You press **Look for updates** or **Update** in Settings > About.
+- You switched on **Look for updates every day** there. It is off at first.
+
+It then asks GitHub for the list of files of the newest release, and for the installer if you want it. As with any download, GitHub sees your IP address, and that the program asking is called Segue. Nothing else about you or your PC is sent. Links open in your browser only when you press them.
 
 ## What it keeps on your PC
 
@@ -12,6 +17,8 @@ Everything is in `%LOCALAPPDATA%\Segue`:
 | `pictures\` | copies of pictures you chose, at screen size, and what was worked out for them |
 | `segue-lock.png` | the picture Segue puts on the lock screen |
 | `lock-original.img`, `wallpaper-original.txt` | your own lock screen picture, and where your wallpaper is, to put them back |
+| `update.txt` | when Segue last looked for updates, and the newest version it found |
+| `Segue-<version>-Setup.exe` | a downloaded update, deleted the next time Settings opens |
 | `safety.txt`, `drawing.txt` | whether the graphics driver had trouble |
 | `segue.log`, `segue.old.log` | what Segue did and when |
 

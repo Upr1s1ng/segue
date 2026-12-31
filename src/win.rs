@@ -34,6 +34,7 @@ pub const WM_TEST: u32 = WM_APP + 2;
 pub const WM_MUSIC: u32 = WM_APP + 3;
 pub const WM_LOCKSCREEN: u32 = WM_APP + 4;
 pub const WM_LOOKED: u32 = WM_APP + 5;
+pub const WM_UPDATE: u32 = WM_APP + 7;
 pub const WM_PICTURES: u32 = WM_APP + 6;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,6 +63,8 @@ pub enum Msg {
     Saver(bool),
     /// Windows' log has been read.
     Looked,
+    /// A newer version has been looked for.
+    Update,
     /// The helper that works on the user's pictures is through.
     Pictures { ok: bool },
     Music(bool),
@@ -129,6 +132,13 @@ pub fn now_ms() -> f64 {
 
 pub fn post(to: HWND, m: u32, w: usize) {
     let _ = unsafe { PostMessageW(Some(to), m, WPARAM(w), LPARAM(0)) };
+}
+
+/// Open a web page or a folder the way the user has set it up. Tests must not.
+pub fn open(what: &str) {
+    if !cfg!(test) && std::env::var_os("SEGUE_TEST").is_none() {
+        unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(what), None, None, SW_SHOWNORMAL) };
+    }
 }
 
 /// A function of a system DLL that only some of our processes need.
@@ -226,6 +236,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         WM_TIMECHANGE => push(Msg::Clock),
         WM_MUSIC => push(Msg::Music(w.0 != 0)),
         WM_LOOKED => push(Msg::Looked),
+        WM_UPDATE => push(Msg::Update),
         WM_PICTURES => push(Msg::Pictures { ok: w.0 != 0 }),
         WM_LOCKSCREEN => push(Msg::LockScreen(match w.0 {
             0 => Outcome::Set,

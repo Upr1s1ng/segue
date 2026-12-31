@@ -17,7 +17,7 @@ float4 ps_style(V i) : SV_Target {
     float wave_ = 0.5 + 0.5 * sin(m.x * 1.5 + 1.6 * sin(m.y * 1.2 + t * 0.17) + t * 0.29);
     wave_ *= 0.5 + 0.5 * sin(m.y * 2.1 - m.x * 0.7 + t * 0.23 + 1);
     wave_ *= smoothstep(-1.7, 1.2, m.x + 0.6 * m.y);
-    float v = lerp(ball, wave_, pose) * (1 + 0.2 * energy + 0.2 * beat);
+    float v = lerp(ball, wave_, pose) * (1 + 0.2 * energy + 0.40 * beat);
     float rad = cell * (0.06 + 0.46 * sqrt(saturate(v)));
     float seen = max(rad, 0.7 * px);                         // a dot smaller than a pixel is a fainter one
     float e = seen - length(q - id - 0.5) * cell;

@@ -1,6 +1,6 @@
 [package]
 name = "segue"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Segue: the lock screen comes alive and settles into the desktop"
 license = "MIT"
@@ -18,9 +18,13 @@ features = [
   "Foundation_Collections",
   "Media",
   "Media_Control",
+  "Security_Cryptography_Core",
   "Storage",
   "Storage_Streams",
   "System_UserProfile",
+  "Web_Http",
+  "Web_Http_Filters",
+  "Web_Http_Headers",
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Graphics_Direct2D",

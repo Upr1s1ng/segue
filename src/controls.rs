@@ -109,6 +109,16 @@ pub enum Id {
     Heart(usize),
     Clear,
     Scroll,
+    // The page about updates, help and uninstalling
+    About,
+    Update,
+    /// Look for updates every day.
+    Updates,
+    /// As in `panel::PAGES`.
+    Page(usize),
+    /// Uninstalling also deletes the settings.
+    Purge,
+    Uninstall,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -160,7 +170,10 @@ pub struct Model<'a> {
     pub naming: Option<usize>,
     /// Colour being picked: which, hue 0..360, saturation, brightness.
     pub pick: Option<(usize, [f32; 3])>,
-    pub dialog: bool,
+    /// Question on top of everything, by the word on its first button.
+    pub dialog: Option<&'a str>,
+    /// A newer version is waiting.
+    pub update: bool,
     /// Text of the button on the message bar, if one is up.
     pub info: Option<&'a str>,
     pub can_play: bool,
@@ -234,6 +247,8 @@ pub fn note(id: Id) -> Option<&'static str> {
         Id::Turn(6) => Some("Moves shapes both pictures have in common. For two pictures of the same scene"),
         Id::Library => Some("Many more styles and colours to choose from"),
         Id::Heart(_) => Some("Keeps this look among your favourites"),
+        Id::Updates => Some("Off: Segue goes online only when you press the button above"),
+        Id::Purge => Some("Settings, presets, favourites and copies of your pictures"),
         Id::Daily => Some("Needs two or more saved pairs"),
         _ => None,
     }
@@ -267,17 +282,19 @@ pub fn scroll_to(i: usize, now: f32, presets: usize) -> f32 {
     now.clamp((x + TILE.0 - 768.0).max(0.0), x).min(max_scroll(presets))
 }
 
+pub fn dialog(yes: &str) -> Vec<Item> {
+    let button = |id, x, main, name: &str| Item { id, r: R::new(DIALOG.x + x, DIALOG.bottom() - 56.0, 192.0, 32.0), kind: Kind::Button { icon: None, main }, name: name.into(), enabled: true };
+    vec![button(Id::Yes, 24.0, true, yes), button(Id::No, 224.0, false, "Cancel")]
+}
+
 /// In keyboard order. While a dialog is up there is nothing else.
 pub fn items(m: &Model) -> Vec<Item> {
+    if let Some(yes) = m.dialog {
+        return dialog(yes);
+    }
     let mut v = vec![];
     let mut add = |id, r, kind, name: &str, enabled| v.push(Item { id, r, kind, name: name.into(), enabled });
     let text = |main| Kind::Button { icon: None, main };
-    if m.dialog {
-        let y = DIALOG.bottom() - 56.0;
-        add(Id::Yes, R::new(DIALOG.x + 24.0, y, 192.0, 32.0), text(true), "Restore", true);
-        add(Id::No, R::new(DIALOG.x + 224.0, y, 192.0, 32.0), text(false), "Cancel", true);
-        return v;
-    }
     add(Id::Play, R::new(20.0, 448.0, 124.0, 32.0), Kind::Button { icon: Some('\u{E768}'), main: true }, "Play unlock", m.can_play);
     add(Id::Full, R::new(152.0, 448.0, 210.0, 32.0), Kind::Button { icon: Some('\u{E740}'), main: false }, "Play on the whole screen", m.can_play && !m.set.off && !m.safe);
 
@@ -358,6 +375,8 @@ pub fn items(m: &Model) -> Vec<Item> {
         add(Id::Gentle(i), R::new(GENTLE.right() - 14.0 - (3 - i) as f32 * w, GENTLE.y + 13.0, w, 32.0), Kind::Choice(s.gentle == g), GENTLES[i], true);
     }
     add(Id::Restore, R::new(SIDE, 710.0, 218.0, 32.0), text(false), "Restore my original wallpapers", !s.off);
+    let (icon, name) = if m.update { ('\u{E896}', "Update") } else { ('\u{E946}', "About") };
+    add(Id::About, R::new(SIDE + 230.0, 710.0, SIDE_W - 230.0, 32.0), Kind::Button { icon: Some(icon), main: m.update }, name, true);
     if let Some(b) = m.info {
         v.push(info_item(&INFO, b));
     }
@@ -505,10 +524,10 @@ mod tests {
         let mut set = Settings::parse("");
         set.colors = Some(Style::Ink.colors());
         let presets = crate::settings::starters();
-        let m = |pick, dialog, naming, info| Model { set: &set, startup: true, presets: &presets, scroll: 0.0, look: "Harbour", naming, pick, dialog, info, can_play: true, safe: false, room: [true; 2] };
+        let m = |pick, dialog, naming, info| Model { set: &set, startup: true, presets: &presets, scroll: 0.0, look: "Harbour", naming, pick, dialog, info, can_play: true, safe: false, room: [true; 2], update: false };
         let pictures = Settings { mine: true, pair: Pics::parse("1.50 2.50 silk"), ..set.clone() };
         for set in [&set, &pictures] {
-            let plain = items(&Model { set, ..m(None, false, Some(1), None) });
+            let plain = items(&Model { set, ..m(None, None, Some(1), None) });
             for (n, a) in plain.iter().enumerate() {
                 assert!(a.r.x >= 0.0 && a.r.y >= 0.0 && a.r.right() <= W && a.r.bottom() <= H, "{a:?} is inside");
                 assert!(!a.name.is_empty());
@@ -519,12 +538,12 @@ mod tests {
                 assert_eq!(hit(&plain, a.r.x + 2.0, a.r.y + 2.0, None, None), Some(a.id));
             }
             let card = cards(set.mine);
-            for r in plain.iter().filter(|i| i.r.x >= SIDE - 1.0 && !matches!(i.id, Id::Look | Id::Library | Id::Mine | Id::Restore)).map(|i| i.r) {
+            for r in plain.iter().filter(|i| i.r.x >= SIDE - 1.0 && !matches!(i.id, Id::Look | Id::Library | Id::Mine | Id::Restore | Id::About)).map(|i| i.r) {
                 assert!(card.iter().any(|c| r.x >= c.x && r.y >= c.y && r.right() <= c.right() + 0.1 && r.bottom() <= c.bottom() + 0.1), "{r:?} is on a card");
             }
         }
         for i in 0..4 {
-            let v = items(&m(Some((i, [10.0, 0.5, 0.5])), false, None, None));
+            let v = items(&m(Some((i, [10.0, 0.5, 0.5])), None, None, None));
             let f = flyout(i);
             assert!(f.x >= 0.0 && f.right() <= W && f.bottom() <= H);
             for a in v.iter().filter(|a| matches!(a.id, Id::Shade | Id::Hue | Id::Hex | Id::Done)) {
@@ -533,8 +552,8 @@ mod tests {
             }
             assert_eq!(hit(&v, flyout(i).x + 2.0, flyout(i).y + 2.0, Some(i), None), None);
         }
-        assert_eq!(items(&m(None, true, None, None)).len(), 2, "a dialog blocks the rest");
-        let v = items(&m(None, false, None, Some("Undo")));
+        assert_eq!(items(&m(None, Some("Restore"), None, None)).len(), 2, "a dialog blocks the rest");
+        let v = items(&m(None, None, None, Some("Undo")));
         assert!(!v.iter().any(|a| a.id != Id::Info && overlap(&a.r, &INFO)));
         assert!([Id::OverApps, Id::ToDesktop].iter().all(|id| note(*id).is_some()));
     }

@@ -19,7 +19,7 @@ float4 ps_style(V i) : SV_Target {
     float2 q = float2(p.x * cos(ang) - p.y * sin(ang), p.x * sin(ang) + p.y * cos(ang));
     q = q * float2(0.55, 1.05) * lerp(1.0, 0.85, pose) + float2(lerp(0.3, 1.0, pose), lerp(0.2, 0.7, pose));
     float2x2 j = { 0.55, 0, 0, 1.05 };             // how q changes with p
-    float amp = 1 + 0.25 * energy + 0.08 * beat;
+    float amp = 1 + 0.25 * energy + 0.14 * beat;
     float a = 0.50, w = 1.7;
     for (int k = 0; k < 3; k++) {
         float2 s, c;

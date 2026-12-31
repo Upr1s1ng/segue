@@ -138,6 +138,8 @@ pub struct App {
     safety: safety::State,
     mark: Mark,
     budget: Budget,
+    /// Pause that was meant to follow the last frame.
+    gap: f64,
     /// Gentle is on, and why if we decided that ourselves.
     gentle: (bool, Option<Reason>),
     saver: bool,
@@ -238,6 +240,7 @@ impl App {
             safety: safety::get(),
             mark: Mark::new(safety::TRAY),
             budget: Budget::default(),
+            gap: 0.0,
             gentle: (true, None),
             saver: win::saver(),
             looked: false,
@@ -377,10 +380,16 @@ impl App {
                 self.safety = safety::get();
                 self.update_gentle(now);
             }
+            Msg::Update => {
+                if let Some(v) = crate::update::news() {
+                    tray::say(tray::Page::About, "A new version of Segue is ready", &format!("Click here to get version {v}."));
+                }
+            }
             Msg::Pictures { ok } => self.made(ok, now),
             Msg::Music(on) => {
                 self.music = on;
-                self.conditions(now);
+                self.budget.forgive();
+                self.update_gentle(now);
             }
             Msg::Clock => self.time_at = Some(now),
             Msg::Preferences => self.preferences(now),
@@ -457,6 +466,8 @@ impl App {
     /// Decide, monitor by monitor, whether this unlock plays.
     fn unlock(&mut self, now: f64) {
         self.scan(now);
+        self.budget.forgive();
+        self.update_gentle(now);
         self.check_time(now); // hours may have passed asleep
         if self.engine.unlocking() {
             log!("unlock: already playing");
@@ -514,7 +525,8 @@ impl App {
             }
             10 => {
                 self.music = !self.music;
-                self.conditions(now);
+                self.budget.forgive();
+                self.update_gentle(now);
             }
             11 => {
                 // The next part of the day.
@@ -966,7 +978,7 @@ impl App {
             if self.test {
                 log!("would tell the user: {}", s.words());
             } else {
-                tray::say(&format!("{} You can turn animation back on in Settings.", s.words()));
+                tray::say(tray::Page::Settings, "Segue has stopped animating", &format!("{} You can turn animation back on in Settings.", s.words()));
             }
         }
     }
@@ -997,6 +1009,7 @@ impl App {
     /// Have a helper process read Windows' log. It is gone after a moment, and the answer comes as `Msg::Looked`.
     fn look(&mut self, now: f64) {
         self.looked_at = now;
+        let news = self.set.updates && !self.test && crate::update::State::get().due(safety::now());
         let main = self.main.0 as usize;
         std::thread::spawn(move || {
             let r = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--look").status());
@@ -1004,6 +1017,9 @@ impl App {
                 log!("could not read Windows' log: {r:?}");
             }
             win::post(HWND(main as _), win::WM_LOOKED, 0);
+            if news && std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--update-look").status()).is_ok() {
+                win::post(HWND(main as _), win::WM_UPDATE, 0);
+            }
         });
     }
 
@@ -1013,7 +1029,7 @@ impl App {
         let busy = g.busy();
         let took = if busy { Some(now - self.paced).filter(|t| *t > CHOKED_MS && self.overlay_up) } else { None };
         if let Some(ms) = g.cost() {
-            self.cost(if self.heavy { 9.0 } else { ms }, now);
+            self.cost(if self.heavy { 15.0 } else { ms }, now);
         } else if let Some(ms) = took {
             log!("the GPU has been busy with a frame for {ms:.0} ms, ending the transition");
             self.engine.on(Event::Abort, now);
@@ -1023,7 +1039,7 @@ impl App {
 
     fn cost(&mut self, ms: f64, now: f64) {
         if self.overlay_up { self.play.cost(ms) } else { self.live.cost(ms) }
-        self.budget.cost(ms);
+        self.budget.cost(ms, self.gap);
         if ms > CHOKED_MS {
             log!("a frame took the GPU {ms:.0} ms, ending the transition");
             self.engine.on(Event::Abort, now);
@@ -1311,7 +1327,9 @@ impl App {
         if (self.overlay_up && now - self.paced < gap) || (calm && self.engine.moving() && self.live.last.is_some_and(|l| now - l < gap)) {
             return Ok(());
         }
-        let scale = self.budget.scale(self.engine.rush(), now - self.paced) as f32;
+        // To music it never rushes, but a smaller picture has to help there as well.
+        let rush = if self.engine.listening() { 1.0 } else { self.engine.rush() };
+        let scale = self.budget.scale(rush, now - self.paced) as f32;
         let mut open = false;
         let mut begin = |mark: &mut Mark| {
             if !open {
@@ -1373,6 +1391,7 @@ impl App {
         if open {
             g.stop();
             self.paced = now;
+            self.gap = gap;
         }
         for (o, _) in covers.iter().filter_map(|i| self.mons[*i].overlay.as_ref()) {
             g.present_overlay(o)?;
@@ -1402,7 +1421,7 @@ impl App {
             self.live.frame(now, gap);
             if self.engine.listening() {
                 if let Some(m) = &mut self.meter {
-                    self.engine.on(Event::Loudness(m.level()), now);
+                    self.engine.on(Event::Loudness(m.level(now)), now);
                 }
             }
         }

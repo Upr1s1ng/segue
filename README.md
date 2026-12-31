@@ -79,7 +79,7 @@ cargo build --release
 
 ## Help and ideas
 
-[Report a bug, suggest something or ask for a wallpaper](https://github.com/Upr1s1ng/segue/issues/new/choose). Segue has no accounts and never goes online; [PRIVACY.md](PRIVACY.md) lists what it reads and keeps.
+[Report a bug, suggest something or ask for a wallpaper](https://github.com/Upr1s1ng/segue/issues/new/choose). Segue has no accounts and goes online only to look for updates when you ask it to; [PRIVACY.md](PRIVACY.md) lists what it reads and keeps.
 
 [MIT licence](LICENSE). Not connected with Microsoft.
 

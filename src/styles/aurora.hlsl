@@ -12,7 +12,7 @@ float4 ps_style(V i) : SV_Target {
         float x = p.x * (0.80 + 0.10 * f) / (1 + 0.20 * (p.y + 1)) + f * 2.3 + lerp(0, 0.5, pose);
         float2 s, c;
         sincos(float2(x * 1.7 + t * 0.16 + f * 1.9, x * 3.9 - t * 0.27 + f * 0.7), s, c);
-        float amp = 1 + 0.5 * energy + 0.15 * beat;
+        float amp = 1 + 0.5 * energy + 0.40 * beat;
         float u = x + amp * (0.34 * s.x + 0.10 * s.y);
         float crowd = max(0.12, 1 + amp * (0.578 * c.x + 0.39 * c.y));
         float hem = lerp(0.62, 0.12, pose) - 0.27 * f + 0.20 * sin(x * 0.9 + t * 0.11 + f * 2.2) + 0.10 * s.x - 0.05 * s.y;

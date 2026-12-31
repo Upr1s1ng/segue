@@ -11,11 +11,13 @@ use crate::pair::{Pic, Pics, Turn};
 use crate::settings::{self, Gentle, Paint, Preset, Settings, Style};
 use crate::studio::{Done, Job, Shown, Studio};
 use crate::win::{self, now_ms, Cmd};
-use crate::{album, faults, lockscreen, log, palette, shelf, startup, uia};
+use crate::update::{self, State, Step, Version};
+use crate::{about, album, faults, lockscreen, log, palette, setup, shelf, startup, uia};
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::*;
@@ -48,6 +50,7 @@ const SAVE_MS: f64 = 200.0;
 const INFO_MS: f64 = 6000.0;
 /// Posted by the tray process: safe mode or Gentle has changed.
 const WM_NEWS: u32 = WM_APP + 1;
+const WM_ABOUT: u32 = WM_APP + 2;
 /// How long a slider has to rest before its picture is cut again, and how long that picture then stays in view.
 const FRAME_MS: f64 = 300.0;
 const FRAMED_MS: f64 = 1000.0;
@@ -93,6 +96,10 @@ pub enum In {
     Drop(Vec<PathBuf>, f32, f32),
     /// The display is on.
     Display(bool),
+    /// Which search for an update, and how far it is.
+    Update(u32, Step),
+    /// Show the page about updates.
+    About,
     Paint,
     Close,
 }
@@ -169,6 +176,45 @@ impl Theme {
             field: color(if dark { 0x1F1F1F } else { 0xFFFFFF }, 1.0),
         }
     }
+}
+
+/// What needs a second thought.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ask {
+    Restore,
+    Uninstall { purge: bool },
+}
+
+impl Ask {
+    /// The question, what it means, and the word on the button.
+    fn words(self) -> [&'static str; 3] {
+        match self {
+            Self::Restore => ["Restore your original wallpapers?", "Your own lock screen picture and desktop wallpaper come back, and Segue switches off. Your presets are kept.", "Restore"],
+            Self::Uninstall { purge: false } => ["Uninstall Segue?", "Your own lock screen picture and desktop wallpaper come back. Your settings stay for next time.", "Uninstall"],
+            Self::Uninstall { purge: true } => ["Uninstall Segue?", "Your own lock screen picture and wallpaper come back. Settings, presets and picture copies are deleted for good.", "Uninstall"],
+        }
+    }
+    fn from(self) -> Id {
+        if self == Self::Restore { Id::Restore } else { Id::Uninstall }
+    }
+}
+
+/// Our own web pages, as on the buttons of the About page.
+const PAGES: [&str; 3] = ["/blob/main/CHANGELOG.md", "/issues/new/choose", "/blob/main/PRIVACY.md"];
+
+const NOT_REMOVED: &str = "The uninstaller did not start. Use Windows Settings > Apps > Installed apps instead.";
+
+/// The page about updates, help and uninstalling.
+struct About {
+    open: bool,
+    step: Step,
+    /// Found on an earlier day.
+    waiting: Option<Version>,
+    purge: bool,
+    installed: bool,
+    /// The search or download that counts, and how to stop it.
+    turn: u32,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 enum Act {
@@ -408,6 +454,7 @@ impl Library {
 pub struct Panel {
     stage: Stage,
     lib: Library,
+    about: About,
     studio: Studio,
     /// What the preview was last given, and the pair that was asked for since.
     shown: Option<Box<Shown>>,
@@ -457,7 +504,7 @@ pub struct Panel {
     naming: Option<usize>,
     pick: Option<(usize, [f32; 3])>,
     edit: Edit,
-    dialog: bool,
+    dialog: Option<Ask>,
     info: Option<Info>,
     mouse: Option<(f32, f32)>,
     hot: Option<Id>,
@@ -492,6 +539,7 @@ impl Panel {
             stage: Stage::new(hwnd, scale, lost, safety.safe.is_some())?,
             studio: Studio::new(hwnd),
             lib: Library::new(),
+            about: About { open: false, step: Step::Idle, waiting: State::get().waiting(), purge: false, installed: setup::installed(), turn: 0, stop: None },
             seen: if shown.is_some() { set.paint() } else { set.fluid() },
             framing: (shown.is_none() && set.paint().pics.is_some()).then_some((1, now)),
             shown,
@@ -527,7 +575,7 @@ impl Panel {
             naming: None,
             pick: None,
             edit: Edit::default(),
-            dialog: false,
+            dialog: None,
             info: None,
             mouse: None,
             hot: None,
@@ -618,7 +666,7 @@ impl Panel {
     }
 
     /// The settings page.
-    fn laid(&self, naming: Option<usize>, pick: Option<(usize, [f32; 3])>, dialog: bool, info: Option<&str>) -> Vec<Item> {
+    fn laid(&self, naming: Option<usize>, pick: Option<(usize, [f32; 3])>, dialog: Option<&str>, info: Option<&str>) -> Vec<Item> {
         items(&Model {
             set: &self.set,
             startup: self.startup,
@@ -632,6 +680,7 @@ impl Panel {
             can_play: self.animations && !self.safe() && !self.playing(),
             safe: self.safe(),
             room: self.room(),
+            update: self.about.waiting.is_some(),
         })
     }
 
@@ -647,11 +696,18 @@ impl Panel {
 
     /// Where the message bar is, if there is one.
     fn bar(&self) -> Option<R> {
-        self.info.as_ref().map(|_| if self.lib.open { shelf::INFO } else { controls::INFO })
+        self.info.as_ref().filter(|_| !self.about.open).map(|_| if self.lib.open { shelf::INFO } else { controls::INFO })
     }
 
     fn arrange(&mut self) {
-        self.items = if self.lib.open { self.shelved() } else { self.laid(self.naming, self.pick, self.dialog, self.info.as_ref().map(|i| i.button)) };
+        let ask = self.dialog.map(|d| d.words()[2]);
+        self.items = if self.lib.open {
+            self.shelved()
+        } else if self.about.open {
+            self.abouts(ask)
+        } else {
+            self.laid(self.naming, self.pick, ask, self.info.as_ref().map(|i| i.button))
+        };
         self.hot = self.mouse.and_then(|(x, y)| hit(&self.items, x, y, self.pick.map(|p| p.0), self.bar()));
         // Whatever had the focus may be gone.
         if self.focus.is_some_and(|f| !self.items.iter().any(|i| i.id == f)) {
@@ -728,6 +784,7 @@ impl Panel {
                 }
             }
             In::Wheel(d) if self.lib.open => self.lib.to = (self.lib.to - d * shelf::DOWN).clamp(0.0, shelf::max_scroll(self.lib.list.len())),
+            In::Wheel(_) if self.about.open => {}
             In::Wheel(d) => {
                 if self.mouse.is_some_and(|(x, y)| controls::STRIP.has(x, y)) {
                     self.scroll = (self.scroll - d * 144.0).clamp(0.0, controls::max_scroll(self.presets.len()));
@@ -786,6 +843,18 @@ impl Panel {
                 self.engine.on(Event::Time(Self::daytime(&self.set)), self.now);
                 self.engine.on(Event::Motion(self.set.motion()), self.now);
             }
+            In::Update(turn, step) => {
+                if turn == self.about.turn && step != self.about.step {
+                    if let Step::Found(v) = step {
+                        self.about.waiting = Some(v);
+                    }
+                    if !matches!(step, Step::Loading(1..)) {
+                        uia::announce(&about::state(&step, self.about.installed));
+                    }
+                    self.about.step = step;
+                }
+            }
+            In::About => self.open_about(),
             In::Paint => {}
             In::Close => {
                 self.focus_on(None);
@@ -821,13 +890,18 @@ impl Panel {
         }
     }
 
-    fn open_library(&mut self) {
+    /// Another page takes the window, so nobody sees the big preview.
+    fn leave_settings(&mut self) {
         self.close_pick();
         self.focus_on(None);
-        // Nobody sees the big preview now.
+        self.dialog = None;
         self.end_demo();
         (self.intro, self.framing) = (None, None);
         self.engine.on(Event::Abort, self.now);
+    }
+
+    fn open_library(&mut self) {
+        self.leave_settings();
         self.lib.open = true;
         if let Some(i) = self.chosen() {
             self.lib.show(i);
@@ -849,6 +923,52 @@ impl Panel {
         if self.keys {
             self.focus_on(Some(Id::Library));
         }
+    }
+
+    // ---- The page about updates and uninstalling
+
+    fn abouts(&self, ask: Option<&str>) -> Vec<Item> {
+        about::items(&about::About { step: &self.about.step, daily: self.set.updates, purge: self.about.purge, installed: self.about.installed, ask })
+    }
+
+    fn open_about(&mut self) {
+        if self.lib.open {
+            self.close_library();
+        }
+        self.leave_settings();
+        self.about.open = true;
+        if let (Step::Idle | Step::Newest, Some(v)) = (&self.about.step, self.about.waiting) {
+            self.about.step = Step::Found(v);
+        }
+        self.arrange();
+        if self.keys {
+            self.focus_on(Some(Id::Update));
+        }
+        uia::announce(&format!("About Segue {}. {}", Version::ours(), about::state(&self.about.step, self.about.installed)));
+    }
+
+    fn close_about(&mut self) {
+        self.focus_on(None);
+        self.about.open = false;
+        self.old = None;
+        self.arrange();
+        if self.keys {
+            self.focus_on(Some(Id::About));
+        }
+    }
+
+    /// Look for a newer version, or get and install it.
+    fn update(&mut self, install: bool) {
+        self.about.turn += 1;
+        self.about.step = if install { Step::Loading(0) } else { Step::Looking };
+        uia::announce(&about::state(&self.about.step, self.about.installed));
+        let (turn, h) = (self.about.turn, self.hwnd.map_or(0, |h| h.0 as usize));
+        self.about.stop = Some(update::start(install, move |s| {
+            push(In::Update(turn, s));
+            if h != 0 {
+                win::post(HWND(h as _), WM_NULL, 0);
+            }
+        }));
     }
 
     /// Use this look.
@@ -1284,7 +1404,7 @@ impl Panel {
     fn key(&mut self, k: VIRTUAL_KEY, shift: bool, ctrl: bool) {
         self.spent = false;
         if k == VK_ESCAPE {
-            if self.dialog {
+            if self.dialog.is_some() {
                 self.press(Id::No);
             } else if let Some((i, _)) = self.pick {
                 self.edit = Edit::new(&self.hex(), 7);
@@ -1293,6 +1413,8 @@ impl Panel {
             } else if let Some(i) = self.naming {
                 self.edit = Edit::default();
                 self.focus_on(Some(Id::Preset(i)));
+            } else if self.about.open {
+                self.press(Id::Back);
             } else if self.lib.open {
                 if self.focus == Some(Id::Find) && self.edit.len() > 0 {
                     self.edit = Edit::new("", shelf::FIND_MAX);
@@ -1518,6 +1640,7 @@ impl Panel {
                 }
             }
             Id::Library => self.open_library(),
+            Id::Back if self.about.open => self.close_about(),
             Id::Back => self.close_library(),
             Id::Only(i) => {
                 self.lib.filter.style = i.checked_sub(1).and_then(|i| Style::ALL.get(i).copied());
@@ -1624,18 +1747,57 @@ impl Panel {
             }
             Id::Restore => {
                 self.close_pick();
-                self.dialog = true;
-                uia::announce(&format!("{ASK} {ASK_MORE}"));
-                self.arrange();
-                self.focus_on(Some(Id::No));
+                self.ask(Ask::Restore);
             }
             Id::No => {
-                self.dialog = false;
+                let from = self.dialog.take().map(Ask::from);
                 self.arrange();
-                self.focus_on(Some(Id::Restore));
+                self.focus_on(from);
             }
+            Id::Yes if matches!(self.dialog, Some(Ask::Uninstall { .. })) => {
+                self.dialog = None;
+                self.save();
+                self.about.step = match setup::uninstall(self.about.purge) {
+                    Ok(()) => Step::Removing,
+                    Err(e) => {
+                        log!("settings: cannot uninstall: {e}");
+                        Step::Failed(NOT_REMOVED)
+                    }
+                };
+                uia::announce(&about::state(&self.about.step, self.about.installed));
+            }
+            Id::About => self.open_about(),
+            Id::Update if about::by_hand(&self.about.step, self.about.installed) => update::browse("/releases/latest"),
+            Id::Update => match self.about.step {
+                Step::Found(_) => self.update(true),
+                Step::Loading(_) => {
+                    if let Some(s) = self.about.stop.take() {
+                        s.store(true, Relaxed);
+                    }
+                    self.about.turn += 1; // whatever it still says no longer counts
+                    self.about.step = self.about.waiting.map_or(Step::Idle, Step::Found);
+                }
+                _ => self.update(false),
+            },
+            Id::Updates => {
+                self.set.updates = !self.set.updates;
+                uia::toggled(id, self.set.updates);
+                self.save_soon();
+                if self.set.updates && matches!(self.about.step, Step::Idle | Step::Failed(_)) {
+                    self.update(false);
+                }
+            }
+            Id::Page(i) => match PAGES.get(i) {
+                Some(p) => update::browse(p),
+                None => win::open(&log::dir().to_string_lossy()),
+            },
+            Id::Purge => {
+                self.about.purge = !self.about.purge;
+                uia::toggled(id, self.about.purge);
+            }
+            Id::Uninstall => self.ask(Ask::Uninstall { purge: self.about.purge }),
             Id::Yes => {
-                self.dialog = false;
+                self.dialog = None;
                 self.save();
                 // Read again: Segue may have written a new lock picture since.
                 let kept = lockscreen::can_restore(&settings::get());
@@ -1685,6 +1847,14 @@ impl Panel {
         }
     }
 
+    fn ask(&mut self, a: Ask) {
+        self.dialog = Some(a);
+        let [title, more, _] = a.words();
+        uia::announce(&format!("{title} {more}"));
+        self.arrange();
+        self.focus_on(Some(Id::No));
+    }
+
     // ---- Settings
 
     fn restyle(&mut self, f: impl FnOnce(&mut Settings)) {
@@ -1720,7 +1890,7 @@ impl Panel {
         self.pics_changed &= !pics;
         settings::change(|s| {
             (s.style, s.colors, s.speed, s.power, s.games) = (m.style, m.colors, m.speed, m.power, m.games);
-            (s.over_apps, s.to_desktop, s.gentle) = (m.over_apps, m.to_desktop, m.gentle);
+            (s.over_apps, s.to_desktop, s.gentle, s.updates) = (m.over_apps, m.to_desktop, m.gentle, m.updates);
             if m.daily && !s.daily {
                 s.pair_day = faults::today(); // the first change is tomorrow
             }
@@ -1803,7 +1973,8 @@ impl Panel {
         if self.lib.open {
             return self.lib.moving();
         }
-        self.playing() || self.engine.moving() || self.demo.is_some() || self.items.iter().any(|i| matches!(i.kind, Kind::Toggle(on) if self.knobs.get(&i.id).is_some_and(|k| *k != on as u8 as f32)))
+        let sliding = self.items.iter().any(|i| matches!(i.kind, Kind::Toggle(on) if self.knobs.get(&i.id).is_some_and(|k| *k != on as u8 as f32)));
+        sliding || !self.about.open && (self.playing() || self.engine.moving() || self.demo.is_some())
     }
 
     /// Advance to `now`.
@@ -1848,7 +2019,7 @@ impl Panel {
                 self.redraw = true;
                 self.arrange();
                 // From the lock picture there is only one way back to the desktop.
-                if slot == 0 && !self.lib.open && self.item(Id::Play).is_some_and(|i| i.enabled) {
+                if slot == 0 && !self.lib.open && !self.about.open && self.item(Id::Play).is_some_and(|i| i.enabled) {
                     self.play();
                 }
             }
@@ -1871,6 +2042,9 @@ impl Panel {
     fn draw(&mut self) -> Result<()> {
         if self.lib.open {
             return self.draw_library();
+        }
+        if self.about.open {
+            return self.draw_about();
         }
         let v = self.engine.view();
         if v.swap == 0.0 {
@@ -1960,6 +2134,56 @@ impl Panel {
         self.finish(r)?;
         self.redraw = more;
         Ok(())
+    }
+
+    fn draw_about(&mut self) -> Result<()> {
+        self.stage.gfx.start();
+        let s = &self.stage;
+        s.canvas.begin(&s.target, if self.mica { color(0, 0.0) } else { self.theme.back });
+        let r = self.draw_abouts();
+        self.finish(r)?;
+        self.redraw = false;
+        Ok(())
+    }
+
+    fn draw_abouts(&self) -> Result<()> {
+        let (c, t) = (&self.stage.canvas, &self.theme);
+        c.text("About Segue", about::TITLE, Font::Title, Align::Left, false, t.text)?;
+        for r in about::CARDS {
+            c.fill(r, 4.0, t.card);
+            c.frame(r, 4.0, 1.0, t.line);
+        }
+        about::LINES.into_iter().for_each(|r| c.fill(r, 0.0, t.line));
+        for (s, y) in about::HEADINGS {
+            c.text(s, R::new(about::HEAD_X, y, 300.0, 20.0), Font::Strong, Align::Left, false, t.text)?;
+        }
+        c.text(&format!("Segue {}", Version::ours()), about::NAME, Font::Title, Align::Left, false, t.text)?;
+        c.text(&about::state(&self.about.step, self.about.installed), about::STATE, Font::Body, Align::Left, true, t.soft)?;
+        if let Step::Loading(n) = self.about.step {
+            c.fill(about::BAR, 2.0, t.ctl_line);
+            c.fill(R::new(about::BAR.x, about::BAR.y, about::BAR.w * n as f32 / 100.0, about::BAR.h), 2.0, t.accent);
+        }
+        let words = if self.about.installed { "Your own lock screen picture and wallpaper come back first." } else { "This copy was not installed. Quit it from the tray and delete the file." };
+        c.text(words, about::WORDS, Font::Body, Align::Left, false, t.text)?;
+        let behind = self.abouts(None);
+        behind.iter().try_for_each(|i| self.draw_item(i))?;
+        self.draw_dialog()?;
+        if self.dialog.is_some() { self.items.iter().try_for_each(|i| self.draw_item(i)) } else { Ok(()) }
+    }
+
+    fn draw_dialog(&self) -> Result<()> {
+        let (c, t) = (&self.stage.canvas, &self.theme);
+        let Some([title, more, _]) = self.dialog.map(Ask::words) else { return Ok(()) };
+        let d = controls::DIALOG;
+        c.fill(R::new(0.0, 0.0, controls::W, controls::H), 0.0, color(0, 0.4));
+        c.shadow(d, 8.0, 1.0);
+        c.fill(d, 8.0, t.back);
+        c.clip(Some(R::new(d.x, d.y, d.w, d.h - 80.0)));
+        c.fill(d, 8.0, t.float);
+        c.clip(None);
+        c.frame(d, 8.0, 1.0, t.ctl_line);
+        c.text(title, R::new(d.x + 24.0, d.y + 20.0, d.w - 48.0, 28.0), Font::Title, Align::Left, false, t.text)?;
+        c.text(more, R::new(d.x + 24.0, d.y + 58.0, d.w - 48.0, 48.0), Font::Body, Align::Left, true, t.text)
     }
 
     fn draw_shelf(&self) -> Result<()> {
@@ -2079,8 +2303,8 @@ impl Panel {
         let floats = |i: &&Item| matches!(i.id, Id::Shade | Id::Hue | Id::Hex | Id::Done | Id::Info | Id::Yes | Id::No);
         // While a dialog is up the list holds nothing else, but the window behind it still has to be there.
         let behind;
-        let list = if self.dialog {
-            behind = self.laid(None, None, false, None);
+        let list = if self.dialog.is_some() {
+            behind = self.laid(None, None, None, None);
             &behind
         } else {
             &self.items
@@ -2102,21 +2326,10 @@ impl Panel {
             c.fill(f, 8.0, t.float);
             c.frame(f, 8.0, 1.0, t.ctl_line);
         }
-        if !self.dialog {
+        if self.dialog.is_none() {
             self.draw_info(controls::INFO)?;
         }
-        if self.dialog {
-            let d = controls::DIALOG;
-            c.fill(R::new(0.0, 0.0, controls::W, controls::H), 0.0, color(0, 0.4));
-            c.shadow(d, 8.0, 1.0);
-            c.fill(d, 8.0, t.back);
-            c.clip(Some(R::new(d.x, d.y, d.w, d.h - 80.0)));
-            c.fill(d, 8.0, t.float);
-            c.clip(None);
-            c.frame(d, 8.0, 1.0, t.ctl_line);
-            c.text(ASK, R::new(d.x + 24.0, d.y + 20.0, d.w - 48.0, 28.0), Font::Title, Align::Left, false, t.text)?;
-            c.text(ASK_MORE, R::new(d.x + 24.0, d.y + 58.0, d.w - 48.0, 48.0), Font::Body, Align::Left, true, t.text)?;
-        }
+        self.draw_dialog()?;
         self.items.iter().filter(floats).try_for_each(|i| self.draw_item(i))
     }
 
@@ -2429,7 +2642,7 @@ impl Panel {
     fn working(&mut self) -> bool {
         let busy = self.stage.gfx.busy();
         if let Some(ms) = self.stage.gfx.cost() {
-            self.budget.cost(ms);
+            self.budget.cost(ms, self.budget.gap(self.engine.view().gap));
         }
         busy
     }
@@ -2452,9 +2665,9 @@ impl Panel {
             let busy = self.working();
             let hidden = self.unseen(h);
             // Slow drifting looks the same with fewer frames.
-            let runs = if self.lib.open { self.lib.tease.as_ref().is_some_and(Tease::moving) } else { self.engine.moving() };
+            let runs = if self.lib.open { self.lib.tease.as_ref().is_some_and(Tease::moving) } else { !self.about.open && self.engine.moving() };
             let slow = runs && self.now - self.drawn < self.budget.gap(0.0);
-            let early = !self.redraw || busy || slow || (!self.lib.open && self.engine.moving() && !self.playing() && self.down.is_none() && self.now - self.drawn < self.engine.view().gap.min(30.0));
+            let early = !self.redraw || busy || slow || (!self.lib.open && !self.about.open && self.engine.moving() && !self.playing() && self.down.is_none() && self.now - self.drawn < self.engine.view().gap.min(30.0));
             if !hidden && !early {
                 match self.draw() {
                     Ok(()) => fails = 0,
@@ -2497,9 +2710,6 @@ impl Panel {
         Ok(())
     }
 }
-
-const ASK: &str = "Restore your original wallpapers?";
-const ASK_MORE: &str = "Your own lock screen picture and desktop wallpaper come back, and Segue switches off. Your presets are kept.";
 
 /// What tells two small pictures apart. How they turn into each other cannot be seen there.
 fn small(p: Paint) -> Paint {
@@ -2662,6 +2872,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             let is = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
             push(In::Key { vk: w.0 as u16, shift: is(VK_SHIFT), ctrl: is(VK_CONTROL) });
         }
+        WM_ABOUT => push(In::About),
         WM_CHAR => push(In::Char(w.0 as u16)),
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => push(In::Theme),
         WM_DPICHANGED => {
@@ -2716,12 +2927,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 }
 
 /// Entry point of the settings process.
-pub fn run() -> Result<()> {
+/// `about`: open the page about updates right away.
+pub fn run(about: bool) -> Result<()> {
     unsafe {
         // A test runs beside the user's own window and leaves it alone.
         let open = if std::env::var_os("SEGUE_TEST").is_some() { None } else { FindWindowW(CLASS, None).ok() };
         if let Some(h) = open {
             let _ = ShowWindow(h, SW_RESTORE);
+            if about {
+                win::post(h, WM_ABOUT, 0);
+            }
             let _ = SetForegroundWindow(h); // only ever after a click in the tray menu
             return Ok(());
         }
@@ -2751,6 +2966,7 @@ pub fn run() -> Result<()> {
         uia::start(h);
         DragAcceptFiles(h, true);
         album::tidy();
+        update::tidy();
         // Tests send these messages themselves, whatever the real PC does.
         let watch = || if std::env::var_os("SEGUE_TEST").is_some() { Ok(()) } else { win::watch_screen(h) };
         if let Err(e) = watch() {
@@ -2758,6 +2974,9 @@ pub fn run() -> Result<()> {
         }
         safety::check(safety::WINDOW);
         let mut panel = Panel::new(Some(h), scale, theme, mica)?;
+        if about {
+            panel.open_about();
+        }
         panel.draw()?; // so the window never shows empty
         if std::env::var_os("SEGUE_TEST").is_some() {
             // Tests must not get in the way of whoever is using the PC.
@@ -2784,7 +3003,7 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        for f in ["settings.txt", "presets.txt", "safety.txt"] {
+        for f in ["settings.txt", "presets.txt", "safety.txt", "update.txt"] {
             let _ = std::fs::remove_file(log::dir().join(f));
         }
         let _ = std::fs::remove_dir_all(album::dir());
@@ -3008,6 +3227,110 @@ mod tests {
         wait(&mut p, 1000.0);
         assert!(p.lib.tease.is_some() && p.lib.tease.as_ref().map(|t| t.look) == p.chosen(), "a surprise plays here too");
         assert_eq!(controls::seen(p.item(Id::Shelf(p.chosen().unwrap())).unwrap()).h, shelf::TILE.1, "and is in view");
+    }
+
+    #[test]
+    fn the_about_page_updates_and_uninstalls() {
+        let (mut p, _one) = panel(true, 1.0);
+        p.about.installed = true;
+        let v = Version([99, 1, 2]);
+        assert_eq!(p.item(Id::About).unwrap().name, "About");
+        click(&mut p, Id::About);
+        assert!(p.about.open && p.item(Id::Charger).is_none());
+        // What a search from before says no longer counts.
+        p.about.turn = 5;
+        p.input(In::Update(4, Step::Found(v)));
+        assert_eq!(p.about.step, Step::Idle);
+        p.input(In::Update(5, Step::Found(v)));
+        assert_eq!(p.item(Id::Update).unwrap().name, "Update to 99.1.2");
+        p.input(In::Update(5, Step::Loading(40)));
+        assert!(!p.item(Id::Uninstall).unwrap().enabled);
+        click(&mut p, Id::Update);
+        assert_eq!(p.about.step, Step::Found(v), "stopped");
+        p.input(In::Update(5, Step::Installing));
+        assert_eq!(p.about.step, Step::Found(v));
+
+        // Nothing is removed without a second yes, and Escape says no.
+        click(&mut p, Id::Purge);
+        click(&mut p, Id::Uninstall);
+        assert_eq!((p.dialog, p.items.len(), p.focus), (Some(Ask::Uninstall { purge: true }), 2, Some(Id::No)));
+        p.draw().unwrap();
+        key(&mut p, VK_ESCAPE);
+        assert_eq!((p.dialog, p.focus, p.about.open), (None, Some(Id::Uninstall), true));
+        // Tests are not installed, so a yes ends here.
+        click(&mut p, Id::Uninstall);
+        click(&mut p, Id::Yes);
+        assert!(matches!(p.about.step, Step::Failed(_)) && p.dialog.is_none());
+
+        // Every control with the keyboard, and back out.
+        p.focus_on(None);
+        let mut seen = vec![];
+        while { key(&mut p, VK_TAB); !seen.contains(&p.focus) } {
+            seen.push(p.focus);
+        }
+        assert_eq!(seen.len(), p.items.iter().filter(|i| i.enabled).count());
+        wait(&mut p, 1000.0);
+        p.draw().unwrap();
+        assert!(!p.moving() && !p.redraw, "at rest");
+        key(&mut p, VK_ESCAPE);
+        assert!(!p.about.open && p.focus == Some(Id::About));
+        assert_eq!(p.item(Id::About).unwrap().name, "Update", "one is waiting");
+        assert!(p.item(Id::Charger).is_some());
+    }
+
+    #[test]
+    fn every_word_about_updates_fits() {
+        let (p, _one) = panel(true, 1.0);
+        let c = &p.stage.canvas;
+        let v = Version([10, 20, 30]);
+        for step in [Step::Idle, Step::Looking, Step::Newest, Step::Found(v), Step::Installing, Step::Removing, Step::Failed(update::NO_NET), Step::Failed(update::BAD_FILE), Step::Failed(update::BLOCKED), Step::Failed(NOT_REMOVED)] {
+            for installed in [true, false] {
+                let s = about::state(&step, installed);
+                assert!(c.width(&s, Font::Body) < 1.8 * about::STATE.w, "{s}"); // two lines, broken between words
+                let items = about::items(&about::About { step: &step, daily: false, purge: false, installed, ask: None });
+                for i in items.iter().filter(|i| matches!(i.kind, Kind::Button { .. })) {
+                    let icon = if matches!(i.kind, Kind::Button { icon: Some(_), .. }) { 38.0 } else { 16.0 };
+                    assert!(c.width(&i.name, Font::Body) + icon <= i.r.w, "{}", i.name);
+                }
+            }
+        }
+        for a in [Ask::Restore, Ask::Uninstall { purge: false }, Ask::Uninstall { purge: true }] {
+            assert!(c.width(a.words()[1], Font::Body) < 1.8 * (controls::DIALOG.w - 48.0), "{a:?} {}", c.width(a.words()[1], Font::Body));
+        }
+        let about = p.item(Id::About).unwrap().r;
+        assert!(c.width("Update", Font::Body).max(c.width("About", Font::Body)) + 38.0 <= about.w);
+        for id in [Id::Updates, Id::Purge] {
+            assert!(c.width(controls::note(id).unwrap(), Font::Small) < 640.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "writes pictures"]
+    fn about_page() {
+        for dark in [true, false] {
+            let n = if dark { "dark" } else { "light" };
+            let (mut p, _one) = panel(dark, 1.5);
+            p.about.installed = true;
+            p.about.waiting = Some(Version([0, 1, 9]));
+            p.arrange();
+            while { p.draw().unwrap(); p.redraw } {}
+            shot(&mut p, &format!("{n}-about-waiting"));
+            click(&mut p, Id::About);
+            p.input(In::Leave);
+            p.draw().unwrap();
+            shot(&mut p, &format!("{n}-about"));
+            p.about.step = Step::Loading(63);
+            p.arrange();
+            p.draw().unwrap();
+            shot(&mut p, &format!("{n}-about-loading"));
+            p.about.step = Step::Failed(update::BLOCKED);
+            p.about.purge = true;
+            p.arrange();
+            click(&mut p, Id::Uninstall);
+            wait(&mut p, 500.0);
+            p.draw().unwrap();
+            shot(&mut p, &format!("{n}-about-ask"));
+        }
     }
 
     #[test]

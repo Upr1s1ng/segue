@@ -2,6 +2,16 @@
 
 Newest first.
 
+## 0.1.2
+
+- Fixed: wallpapers stopped reacting to music a few seconds after it started
+- Every style now moves clearly with the beat, at any volume. Dunes and Stars react too
+- Settings has an About page: look for updates and install them, see what's new, report a problem, open the log folder and uninstall
+- Segue can look for updates every day. This is off until you switch it on
+- Uninstalling from Settings asks once and puts your own lock screen picture and wallpaper back first
+
+If you have 0.1.1, install this version by hand once. From then on Segue can update itself.
+
 ## 0.1.1
 
 The first public version.

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 //! Segue: the lock screen comes alive and settles into the desktop.
+mod about;
 mod album;
 mod app;
 mod budget;
@@ -25,6 +26,7 @@ mod studio;
 mod tray;
 mod uia;
 mod unlock;
+mod update;
 mod wallpaper;
 mod watchdog;
 mod win;
@@ -65,8 +67,9 @@ fn main() {
         Some("--preview") => tell(Cmd::Preview),
         Some("--pause") => tell(Cmd::Pause),
         Some("--quit") => tell(Cmd::Quit),
-        Some("--settings") => panel::run(),
+        Some("--settings") => panel::run(args.get(1).is_some_and(|a| a == "about")),
         Some("--look") => safety::look(),
+        Some("--update-look") => update::look(),
         Some("--pictures") => album::work(&args[1..]),
         Some("--stop") => setup::stop(),
         Some("--give-back") => match setup::give_back() {

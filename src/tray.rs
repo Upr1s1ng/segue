@@ -21,7 +21,15 @@ pub static PAUSED: AtomicBool = AtomicBool::new(false);
 pub static OFF: AtomicBool = AtomicBool::new(false);
 /// Still pictures only.
 pub static SAFE: AtomicBool = AtomicBool::new(false);
-static TEXT: Mutex<String> = Mutex::new(String::new());
+static TEXT: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+/// Where a click on a notification leads.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Page {
+    Settings,
+    About,
+}
+static ABOUT: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
@@ -44,11 +52,12 @@ impl Tray {
     }
 }
 
-/// Tell the user something in a Windows notification. Clicking it opens Settings.
-pub fn say(text: &str) {
+/// Tell the user something in a Windows notification. Clicking it opens `page`.
+pub fn say(page: Page, title: &str, text: &str) {
     if let Ok(mut t) = TEXT.lock() {
-        *t = text.into();
+        *t = (title.into(), text.into());
     }
+    ABOUT.store(page == Page::About, Relaxed);
     for h in win::windows_of_class(CLASS) {
         if win::pid_of(h) == std::process::id() {
             win::post(h, WM_SAY, 0);
@@ -64,9 +73,9 @@ fn balloon(h: HWND) {
         let room = to.len() - 1; // ends in a zero
         to[..room].iter_mut().zip(s.encode_utf16()).for_each(|(a, b)| *a = b);
     };
-    put(&mut d.szInfoTitle, "Segue has stopped animating");
     if let Ok(t) = TEXT.lock() {
-        put(&mut d.szInfo, &t);
+        put(&mut d.szInfoTitle, &t.0);
+        put(&mut d.szInfo, &t.1);
     }
     log!("tray: told the user: {}", unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) }.as_bool());
 }
@@ -179,7 +188,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             LRESULT(0)
         }
         WM_ICON if l.0 as u32 == NIN_BALLOONUSERCLICK => {
-            helper(&["--settings"]);
+            helper(if ABOUT.load(Relaxed) { &["--settings", "about"] } else { &["--settings"] });
             LRESULT(0)
         }
         WM_SAY => {

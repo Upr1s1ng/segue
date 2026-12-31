@@ -1,6 +1,9 @@
 ; Per-user installer: no admin rights, everything lives in the user's own profile.
 ; Built by tools\release.ps1, which passes VERSION, EXE, OUT and, if there is a certificate, SIGN.
 ;   Silent: Segue-Setup.exe /S [/AUTOSTART]      uninstall.exe /S [/PURGE]
+;   From Segue's own settings: Segue-Setup.exe /S /UPDATE starts Segue again afterwards, and
+;   uninstall.exe /INAPP /PURGE or /KEEP asks nothing twice but still says when something goes wrong.
+; APP is another name only in tools\test-setup.ps1, so that the test never meets the real Segue.
 Unicode true
 ManifestDPIAware true
 ManifestDPIAwareness PerMonitorV2
@@ -13,13 +16,17 @@ SetCompressor /SOLID lzma
 !include WinVer.nsh
 !include x64.nsh
 
+!ifndef APP
+  !define APP "Segue"
+!endif
 !define RUN "Software\Microsoft\Windows\CurrentVersion\Run"
 !define APPROVED "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
-!define UNINST "Software\Microsoft\Windows\CurrentVersion\Uninstall\Segue"
+!define UNINST "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP}"
 
 Name "Segue"
 OutFile "${OUT}"
-InstallDir "$LOCALAPPDATA\Programs\Segue"
+InstallDir "$LOCALAPPDATA\Programs\${APP}"
+InstallDirRegKey HKCU "${UNINST}" "InstallLocation"
 BrandingText "Segue ${VERSION}"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey ProductName "Segue"
@@ -42,15 +49,33 @@ VIAddVersionKey LegalCopyright "Copyright (C) 2026 Segue"
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
+!define MUI_PAGE_CUSTOMFUNCTION_PRE un.Asked
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+Var Update  ; 1 = started by Segue itself
+Var Ran     ; the tray program was running
+Var InApp   ; 1 = Segue has already asked
+
+; Back to where the user pressed the button.
+!macro Back
+  ${If} $Ran = 1
+    Exec '"$INSTDIR\segue.exe"'
+  ${EndIf}
+  Exec '"$INSTDIR\segue.exe" --settings about'
+!macroend
 
 Section "Segue" Main
   SectionIn RO
   ; The new exe closes whatever copy is running, wherever that one was started from.
   InitPluginsDir
   File "/oname=$PLUGINSDIR\segue.exe" "${EXE}"
+  StrCpy $Ran 0
+  FindWindow $0 "${APP}Main"
+  ${If} $0 <> 0
+    StrCpy $Ran 1
+  ${EndIf}
   ExecWait '"$PLUGINSDIR\segue.exe" --stop' $0
   ${If} $0 <> 0
     DetailPrint "The running Segue could not be closed ($0)."
@@ -69,13 +94,16 @@ Section "Segue" Main
     ${If} $1 > 20
       SetErrorLevel 3
       MessageBox MB_ICONSTOP "segue.exe is in use and could not be replaced. Quit Segue from its tray icon and try again." /SD IDOK
+      ${If} $Update = 1
+        !insertmacro Back
+      ${EndIf}
       Abort
     ${EndIf}
     Sleep 250
   ${Loop}
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
-  CreateShortcut "$SMPROGRAMS\Segue.lnk" "$INSTDIR\segue.exe" "--settings"
+  CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\segue.exe" "--settings"
   WriteRegStr HKCU "${UNINST}" DisplayName "Segue"
   WriteRegStr HKCU "${UNINST}" DisplayVersion "${VERSION}"
   WriteRegStr HKCU "${UNINST}" Publisher "Segue"
@@ -91,13 +119,19 @@ SectionEnd
 
 ; Same value, same wording as the switch in Segue's own settings.
 Section /o "Start Segue with Windows" Autostart
-  WriteRegStr HKCU "${RUN}" "Segue" '"$INSTDIR\segue.exe"'
-  DeleteRegValue HKCU "${APPROVED}" "Segue"
+  WriteRegStr HKCU "${RUN}" "${APP}" '"$INSTDIR\segue.exe"'
+  DeleteRegValue HKCU "${APPROVED}" "${APP}"
 SectionEnd
 
 Section "-"
   ${IfNot} ${SectionIsSelected} ${Autostart}
-    DeleteRegValue HKCU "${RUN}" "Segue"
+    DeleteRegValue HKCU "${RUN}" "${APP}"
+  ${EndIf}
+SectionEnd
+
+Section "-"
+  ${If} $Update = 1
+    !insertmacro Back
   ${EndIf}
 SectionEnd
 
@@ -108,28 +142,57 @@ Function .onInit
     Abort
   ${EndIf}
   ; An update keeps the choice made before.
-  ReadRegStr $0 HKCU "${RUN}" "Segue"
+  ReadRegStr $0 HKCU "${RUN}" "${APP}"
   ${GetParameters} $1
   ClearErrors
   ${GetOptions} $1 "/AUTOSTART" $2
   ${IfNot} ${Errors}
     StrCpy $0 "on"
   ${EndIf}
+  ClearErrors
+  ${GetOptions} $1 "/UPDATE" $2
+  ${IfNot} ${Errors}
+    StrCpy $Update 1
+  ${EndIf}
   ${If} $0 != ""
     !insertmacro SelectSection ${Autostart}
   ${EndIf}
 FunctionEnd
 
+Function un.onInit
+  ${GetParameters} $1
+  ClearErrors
+  ${GetOptions} $1 "/INAPP" $2
+  ${IfNot} ${Errors}
+    StrCpy $InApp 1
+  ${EndIf}
+FunctionEnd
+
+Function un.Asked
+  ${If} $InApp = 1
+    Abort
+  ${EndIf}
+FunctionEnd
+
 Section "Uninstall"
+  ${If} $InApp = 1
+    SetAutoClose true
+  ${EndIf}
   ; Quits Segue, then puts the user's own lock screen picture and wallpaper back.
   ExecWait '"$INSTDIR\segue.exe" --give-back' $0
   DetailPrint "Original wallpapers: $0"
   ${If} $0 = 2
     MessageBox MB_ICONINFORMATION "Windows never gave Segue a copy of your old lock screen picture (this happens with Windows Spotlight), so it cannot be put back automatically. You can choose it again in Settings > Personalisation > Lock screen." /SD IDOK
   ${ElseIf} $0 <> 0
-    MessageBox MB_ICONEXCLAMATION|MB_YESNO "Your original wallpapers could not be put back. Your lock screen picture is kept in $LOCALAPPDATA\Segue as lock-original.img.$\n$\nRemove Segue anyway?" /SD IDYES IDYES +3
+    MessageBox MB_ICONEXCLAMATION|MB_YESNO "Your original wallpapers could not be put back. Your lock screen picture is kept in $LOCALAPPDATA\${APP} as lock-original.img.$\n$\nRemove Segue anyway?" /SD IDYES IDYES anyway
     SetErrorLevel 4
+    ${If} $InApp = 1
+      StrCpy $Ran 1
+      !insertmacro Back
+      Quit
+    ${EndIf}
     Abort
+    anyway:
   ${EndIf}
 
   StrCpy $1 0
@@ -145,30 +208,44 @@ Section "Uninstall"
   ${Loop}
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
-  Delete "$SMPROGRAMS\Segue.lnk"
-  DeleteRegValue HKCU "${RUN}" "Segue"
-  DeleteRegValue HKCU "${APPROVED}" "Segue"
+  Delete "$SMPROGRAMS\${APP}.lnk"
+  DeleteRegValue HKCU "${RUN}" "${APP}"
+  DeleteRegValue HKCU "${APPROVED}" "${APP}"
   DeleteRegKey HKCU "${UNINST}"
 
-  Delete "$LOCALAPPDATA\Segue\segue.log"
-  Delete "$LOCALAPPDATA\Segue\segue.old.log"
-  Delete "$LOCALAPPDATA\Segue\pictures\ready-*.bin"
-  Delete "$LOCALAPPDATA\Segue\pictures\*.tmp"
+  Delete "$LOCALAPPDATA\${APP}\segue.log"
+  Delete "$LOCALAPPDATA\${APP}\segue.old.log"
+  Delete "$LOCALAPPDATA\${APP}\update.txt"
+  Delete "$LOCALAPPDATA\${APP}\Segue-*-Setup.exe"
+  Delete "$LOCALAPPDATA\${APP}\pictures\ready-*.bin"
+  Delete "$LOCALAPPDATA\${APP}\pictures\*.tmp"
   ${GetParameters} $1
   ClearErrors
   ${GetOptions} $1 "/PURGE" $2
   ${IfNot} ${Errors}
     Goto purge
   ${EndIf}
+  ClearErrors
+  ${GetOptions} $1 "/KEEP" $2
+  ${IfNot} ${Errors}
+    Goto keep
+  ${EndIf}
   MessageBox MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON2 "Also delete your Segue settings, saved presets and the copies of pictures you chose?" /SD IDNO IDNO keep
   purge:
-  Delete "$LOCALAPPDATA\Segue\settings.txt"
-  Delete "$LOCALAPPDATA\Segue\presets.txt"
-  Delete "$LOCALAPPDATA\Segue\favourites.txt"
-  Delete "$LOCALAPPDATA\Segue\safety.txt"
-  Delete "$LOCALAPPDATA\Segue\pictures\*.png"
+  Delete "$LOCALAPPDATA\${APP}\settings.txt"
+  Delete "$LOCALAPPDATA\${APP}\presets.txt"
+  Delete "$LOCALAPPDATA\${APP}\favourites.txt"
+  Delete "$LOCALAPPDATA\${APP}\safety.txt"
+  Delete "$LOCALAPPDATA\${APP}\pictures\*.png"
+!if "${APP}" == "Segue" ; the test must not reach the real folder
   RMDir "$LOCALAPPDATA\Segue\pictures"
+!endif
   keep:
+!if "${APP}" == "Segue"
   ; Goes only if nothing of the user's is left in it.
   RMDir "$LOCALAPPDATA\Segue"
+!endif
+  ${If} $InApp = 1
+    MessageBox MB_ICONINFORMATION "Segue is uninstalled." /SD IDOK
+  ${EndIf}
 SectionEnd

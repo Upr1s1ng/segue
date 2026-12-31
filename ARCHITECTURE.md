@@ -36,6 +36,7 @@ A frame depends only on a `Look` (clock, pose, energy, and so on) and a `Paint` 
 | `src/gfx.rs` | the graphics device, drawing, reading frames back, pixel tests |
 | `src/scene.hlsl`, `src/styles/`, `src/pictures.hlsl` | the shaders, compiled by `build.rs` |
 | `src/looks.txt`, `src/library.rs`, `src/shelf.rs` | the built-in looks and their page |
+| `src/update.rs`, `src/about.rs` | looking for and installing updates, and the page for that and for uninstalling |
 | `src/pair.rs`, `src/album.rs`, `src/studio.rs` | your own pictures: reading, comparing, keeping |
 | `src/lockscreen.rs`, `src/wallpaper.rs` | the lock picture and the still wallpaper, and the way back for both |
 | `src/safety.rs`, `src/faults.rs`, `src/watchdog.rs` | graphics failures, safe mode, the second process |

@@ -26,7 +26,7 @@ float4 ps_style(V i) : SV_Target {
     float dust = core * (0.35 + 1.1 * smoothstep(0.25, 0.75, n1));
     float3 hue = lerp(col[1].rgb, col[2].rgb, smoothstep(0.35, 0.65, n2));
     hue = lerp(hue, col[3].rgb, 0.7 * core * core * smoothstep(0.35, 0.7, n1));
-    float3 c = col[0].rgb * (1.1 + 0.6 * smoothstep(-0.8, 1.2, p.y)) + hue * dust * 0.55 * (1 - 0.75 * lane);
+    float3 c = col[0].rgb * (1.1 + 0.6 * smoothstep(-0.8, 1.2, p.y)) + hue * dust * (0.55 + 0.35 * beat) * (1 - 0.75 * lane);
     // Stars: three sizes of cell, one star in some of them.
     float size = 0.055;
     float3 st = 0;
@@ -43,7 +43,7 @@ float4 ps_style(V i) : SV_Target {
         float len = real + energy * size * 0.18;
         float2 m = float2(dot(o, along) / len, dot(o, dir) / real);
         float v = exp(-dot(m, m)) * sq(rad / real) * lerp(1, real / len, 0.6);
-        st += on * v * (0.4 + 1.6 * bright) * lerp(1, lerp(col[1].rgb, col[3].rgb, r.y), 0.45);
+        st += on * v * (0.4 + 1.6 * bright) * (1 + 0.8 * beat) * lerp(1, lerp(col[1].rgb, col[3].rgb, r.y), 0.45);
         size *= 1.75;
     }
     c += st * lerp(1, 0.75, pose);

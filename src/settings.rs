@@ -132,6 +132,8 @@ pub struct Settings {
     pub over_apps: bool,
     /// Minimize everything at unlock, behind the overlay.
     pub to_desktop: bool,
+    /// Look for a newer version every day. Off means Segue goes online only when asked to.
+    pub updates: bool,
     /// The user asked for their own wallpapers back.
     pub off: bool,
     /// Keep the lock screen picture in step.
@@ -299,7 +301,7 @@ impl Settings {
 
     fn text(&self) -> String {
         format!(
-            "style={}\ncolors={}\nmine={}\npair={}\ndaily={}\npair_day={}\ncharger={}\nbattery={}\nmusic={}\ntime={}\nspeed={}\npower={}\ngames={}\ngentle={}\nover_apps={}\nto_desktop={}\noff={}\nlock={}\nlock_key={}\nlock_manual={}\n",
+            "style={}\ncolors={}\nmine={}\npair={}\ndaily={}\npair_day={}\ncharger={}\nbattery={}\nmusic={}\ntime={}\nspeed={}\npower={}\ngames={}\ngentle={}\nover_apps={}\nto_desktop={}\nupdates={}\noff={}\nlock={}\nlock_key={}\nlock_manual={}\n",
             self.style.name(),
             self.colors.as_ref().map(hex).unwrap_or_default(),
             self.mine,
@@ -316,6 +318,7 @@ impl Settings {
             self.gentle.name(),
             self.over_apps,
             self.to_desktop,
+            self.updates,
             self.off,
             self.lock,
             self.lock_key,
@@ -344,6 +347,7 @@ impl Settings {
             gentle: Gentle::ALL.into_iter().find(|g| Some(g.name()) == get("gentle")).unwrap_or(Gentle::Auto),
             over_apps: on("over_apps", false),
             to_desktop: on("to_desktop", false),
+            updates: on("updates", false),
             off: on("off", false),
             lock: on("lock", true),
             lock_key: get("lock_key").unwrap_or_default().into(),

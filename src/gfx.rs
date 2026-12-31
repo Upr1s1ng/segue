@@ -1372,6 +1372,27 @@ mod tests {
     }
 
     /// `cargo test --profile quick samples -- --ignored`: stills into out\\samples.
+    /// A full beat has to be seen in every style, and must not be a flash.
+    #[test]
+    fn every_style_shows_the_beat() {
+        let g = gfx();
+        for s in styles() {
+            let still = settled(Daytime::Any).view().desktop;
+            let shot = |beat: f32| g.capture((480, 270), &own(s), &Look { beat, ..still }).unwrap();
+            let (a, b) = (shot(0.0), shot(1.0));
+            let far = |x: &[u8], y: &[u8]| x.iter().zip(y).map(|(x, y)| x.abs_diff(*y) as f64).sum::<f64>() / x.len() as f64;
+            let sum = |v: &[u8]| v.iter().map(|v| *v as f64).sum::<f64>() / v.len() as f64;
+            let (d, light) = (far(&a, &b), sum(&b) - sum(&a));
+            println!("{}: {d:.1} different, {light:.1} lighter", s.name());
+            assert!(d > 2.0 && light.abs() < 25.0, "{}: {d} {light}", s.name());
+            if std::env::var_os("BEATS").is_some() {
+                for (i, v) in [&a, &b].into_iter().enumerate() {
+                    save_png(std::path::Path::new(&format!("out/t/beat-{}-{i}.png", s.name())), 480, 270, v).unwrap();
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "writes pictures"]
     fn samples() {

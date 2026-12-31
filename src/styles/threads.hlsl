@@ -22,7 +22,7 @@ float4 ps_style(V i) : SV_Target {
         float x = q.x + f * 1.9;
         float2 s, co;
         sincos(float2(x * 1.15 + t * 0.17 + f, x * 1.9 - t * 0.23 + f * 2), s, co);
-        float swing = 1 + 0.3 * energy + 0.1 * beat;
+        float swing = 1 + 0.3 * energy + 0.30 * beat;
         float mid = (f - 1) * lerp(0.22, 0.34, pose) + swing * 0.24 * s.x;
         float half_h = 0.045 + 0.30 * sq(s.y) * lerp(1, 0.85, pose);
         float v = (q.y - mid) / half_h;

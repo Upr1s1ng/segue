@@ -306,6 +306,7 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
             Id::Heart(i) => 7000 + i as i32,
             Id::Color(i) => 4000 + i as i32,
             Id::Gentle(i) => 4500 + i as i32,
+            Id::Page(i) => 4600 + i as i32,
             other => format!("{other:?}").bytes().fold(5000, |h: i32, b| h.wrapping_mul(31).wrapping_add(b as i32) & 0xFF_FFFF | 0x100_0000),
         };
         unsafe {

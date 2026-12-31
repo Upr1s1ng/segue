@@ -55,7 +55,7 @@ float2 plane(float2 uv, out float ring) {
 
 float4 finish(float3 c, float ring, float4 pos) {
     c = ring > 0 ? c + ring * (0.35 * c + 0.05 * col[3].rgb) : c * (1 + 0.35 * ring);
-    c = max(0, lerp(luma(c).xxx, c, sat)) * tint * light * (1 + 0.10 * beat);
+    c = max(0, lerp(luma(c).xxx, c, sat)) * tint * light * (1 + 0.18 * beat);
     c = c < 0.8 ? c : 0.8 + 0.2 * (1 - exp((0.8 - c) / 0.2)); // soft shoulder instead of clipping
     c = c < 0.0031308 ? c * 12.92 : 1.055 * pow(max(c, 1e-6), 1 / 2.4) - 0.055;
     // Fixed pattern, so smooth gradients never band and a frozen frame stays bit-identical.
@@ -71,7 +71,7 @@ float4 ps_ribbons(V i) : SV_Target {
     float ang = lerp(-0.62, -0.30, pose);
     float2 q = float2(p.x * cos(ang) - p.y * sin(ang), p.x * sin(ang) + p.y * cos(ang));
     q.y -= lerp(0.0, 0.34, pose);
-    float swing = 1 + 0.35 * energy + 0.12 * beat;
+    float swing = 1 + 0.35 * energy + 0.30 * beat;
 
     float3 c = col[0].rgb * corner(1.25 - 0.45 * length(p - float2(0.5, -0.3)));
     for (int k = 0; k < 6; k++) {
@@ -123,7 +123,7 @@ float3 drop(int k) {
     float2 lock = orbit * float2(0.50, 0.40);
     float2 desk = float2(0.50, 0.10) + orbit * float2(0.84, 0.56);
     return float3(lerp(lock, desk, pose) * (1 + 0.10 * energy),
-                  sq((0.16 + 0.15 * frac(f * 0.618 + 0.2)) * lerp(1.12, 1.0, pose) * (1 + 0.07 * beat)));
+                  sq((0.16 + 0.15 * frac(f * 0.618 + 0.2)) * lerp(1.12, 1.0, pose) * (1 + 0.14 * beat)));
 }
 
 Drops vs_blobs(uint id : SV_VertexID) {
@@ -202,7 +202,7 @@ float4 ps_ink(V i) : SV_Target {
     float2 z = p * lerp(0.95, 0.80, pose) + 20;
     float2 a = float2(fbm(z + circle(0.11, 1.3, 0.0), 3), fbm(z + 5.2 + circle(0.09, 1.3, 2.0), 3));
     float2 b = float2(fbm(z + 2.4 * a + circle(0.13, 1.0, 1.0), 4), fbm(z + 2.4 * a + 8.3 + circle(0.10, 1.1, 4.0), 4));
-    float f = fbm(z * float2(1.15, 0.80) + (2.9 + 0.5 * energy + 0.12 * beat) * b, 5);
+    float f = fbm(z * float2(1.15, 0.80) + (2.9 + 0.5 * energy + 0.30 * beat) * b, 5);
 
     // Where the ink is: a falling plume on the lock screen, a cloud on the right on the desktop.
     float2 w = p + (b - 0.5) * 1.5;

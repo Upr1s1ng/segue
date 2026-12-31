@@ -26,8 +26,8 @@ float4 ps_style(V i) : SV_Target {
     float lit = 0.55 + 0.45 * sun;
     // Ripples only where the wind blows, finer than anything else and gone in the shade.
     float rip = sin(h * 95 + 5 * noise(q * 5 + 3) + t * 0.6);
-    lit += 0.10 * rip * smoothstep(0.02, 0.35, s) * (1 - slip) * saturate(1.3 - w * 22);
-    float3 lightc = lerp(col[2].rgb, col[3].rgb, saturate(lit * up * 1.15));
+    lit += (0.10 + 0.20 * beat) * rip * smoothstep(0.02, 0.35, s) * (1 - slip) * saturate(1.3 - w * 22);
+    float3 lightc = lerp(col[2].rgb, col[3].rgb, saturate(lit * up * (1.15 + 0.25 * beat)));
     float3 wind = lerp(col[1].rgb, lightc, smoothstep(0.0, 0.75, up * 0.8 + 0.4 * lit - 0.1) * smoothstep(0, 0.12, s));
     float deep = saturate((s - crest) / (1 - crest));
     float3 shade = lerp(lerp(col[0].rgb, col[1].rgb, 0.18), col[1].rgb, deep * deep);

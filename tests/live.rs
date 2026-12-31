@@ -1252,6 +1252,36 @@ fn library_styles() {
     assert_eq!(wallpaper(), own);
 }
 
+/// Music keeps every style moving, on a made-up monitor of full size. About 60 s.
+#[test]
+#[ignore = "starts Segue on made-up monitors"]
+fn music() {
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let set = |style: &str| std::fs::write(log_dir().join("settings.txt"), format!("lock=false\nmusic=true\ntime=false\nstyle={style}\n")).unwrap();
+    Aside::clean("");
+    set("ribbons");
+    let s = Aside::go(&[("SEGUE_SCREENS", "-9000,-9000,-7080,-7920")]);
+    expect(0, "built 1920x1080", 5000);
+    s.send(WM_TEST, MUSIC);
+    let mut dull = vec![];
+    for style in ["ribbons", "blobs", "ink", "aurora", "paper", "chrome", "glass", "dunes", "threads", "contours", "stars", "dots"] {
+        set(style);
+        s.send(WM_CMD, SETTINGS);
+        ms(1500);
+        s.send(WM_TEST, STATS);
+        ms(50);
+        let at = log().len();
+        ms(3000);
+        s.send(WM_TEST, STATS);
+        let line = expect(at, "live: ", 500);
+        println!("  {style}: {}", line.split("live: ").last().unwrap());
+        if num(&line, "live: ") < 40.0 || log().contains("gentle: true, because of Some(Budget)") {
+            dull.push(style);
+        }
+    }
+    assert!(dull.is_empty(), "standing still while music plays: {dull:?}");
+}
+
 /// The same when something is missing, over the days, and with a GPU in trouble. About 40 s.
 #[test]
 #[ignore = "starts Segue on made-up monitors"]
