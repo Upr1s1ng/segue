@@ -1,0 +1,221 @@
+---
+import { getImage } from 'astro:assets';
+import '../styles/site.css';
+import font from '@fontsource-variable/onest/files/onest-latin-wght-normal.woff2?url';
+import a from '../stills/pair/a.avif';
+import b from '../stills/pair/b.avif';
+import { SITE_URL, REPO } from '../../site.config.mjs';
+import { count, styles, tall } from '../lib/looks';
+
+const [first] = styles;
+/** Small, because all twelve are decoded in the middle of the first unlock. */
+const icons = await Promise.all(styles.map(async (s) => (await getImage({ src: s.looks[0].picture, width: 102, height: 102, fit: 'cover', format: 'webp' })).src));
+const latest = `${REPO}/releases/latest`;
+const request = `${REPO}/issues/new?template=wallpaper.yml`;
+const title = 'Segue: your lock screen flows into your desktop';
+const about = 'A small, free app for Windows 11. When you unlock, the picture on your lock screen starts to move and settles as your wallpaper. Try it on the page.';
+const abs = (p: string) => new URL(p, Astro.site).href;
+const turns = [['auto', 'Auto'], ['melt', 'Melt'], ['bleed', 'Ink'], ['silk', 'Silk'], ['rings', 'Ripple'], ['depth', 'Depth'], ['match', 'Match']];
+const FRAME = 1000 / 60;
+const data = { '@context': 'https://schema.org', '@type': 'SoftwareApplication', name: 'Segue', description: about, operatingSystem: 'Windows 11', applicationCategory: 'DesktopEnhancementApplication', offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' }, license: 'https://opensource.org/license/mit', downloadUrl: latest };
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>{title}</title>
+    <meta name="description" content={about} />
+    {SITE_URL && <link rel="canonical" href={abs('/')} />}
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Segue" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={about} />
+    {SITE_URL && <>
+      <meta property="og:url" content={abs('/')} />
+      <meta property="og:image" content={abs('/og.jpg')} />
+      <meta property="og:image:width" content="1200" />
+      <meta property="og:image:height" content="630" />
+      <meta property="og:image:alt" content="A lock screen with a large clock over coloured ribbons. It says: Segue turns your lock screen into your desktop." />
+    </>}
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#10162b" />
+    <script is:inline src="/boot.js"></script>
+    <link rel="preload" href={font} as="font" type="font/woff2" crossorigin />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
+    <link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="/icon-192.png" />
+    <script is:inline type="application/ld+json" set:html={JSON.stringify(data).replace(/</g, '\\u003c')} />
+  </head>
+  <body>
+    <a class="skip" href="#yours">Skip the lock screen</a>
+    <p id="said" class="unseen" role="status"></p>
+
+    <header id="top" data-tone="dark">
+      <div class="back" aria-hidden="true">
+        <picture>
+          <source media="(max-aspect-ratio: 9/16)" srcset={tall} />
+          <img id="still-lock" src={first.lock} alt="" fetchpriority="high" />
+        </picture>
+        <img id="still-desk" src={first.desk} alt="" loading="lazy" />
+        <canvas id="sea"></canvas>
+      </div>
+
+      <div id="lock">
+        <div class="clock" aria-hidden="true"><b data-time></b><span data-day></span></div>
+        <button id="unlock" type="button">
+          <span class="what">Segue turns your lock screen into your desktop.</span>
+          <span class="how"><span class="mouse">Click, or press any key</span><span class="touch">Swipe up, or tap</span></span>
+        </button>
+      </div>
+
+      <div id="desk">
+        <div id="panel" tabindex="-1">
+          <h1>Unlock, and the picture keeps going.</h1>
+          <p>Segue is a small app for Windows 11. The picture on your lock screen starts to move when you unlock, and comes to rest as your wallpaper.</p>
+          <div class="row">
+            <a class="btn" href="#download">Download</a>
+            <button class="btn quiet" id="relock" type="button">Lock it again</button>
+          </div>
+        </div>
+        <div class="bar">
+          <nav aria-label="On this page"><a href="#yours">Your pictures</a><a href="#library">Library</a><a href="#cost">Cost to your PC</a><a href="#undo">Undo</a></nav>
+          <div id="styles" role="group" aria-label="Style">
+            {styles.map((s, i) => (
+              <button type="button" aria-label={s.title} title={s.title} aria-pressed={i === 0 ? 'true' : 'false'} data-style={s.id} data-colors={s.looks[0].colors.join(' ')} data-tone={s.looks[0].light ? 'light' : 'dark'} data-lock={s.lock} data-desk={s.desk}>
+                <img src={icons[i]} alt="" width="34" height="34" />
+              </button>
+            ))}
+          </div>
+          <div class="tray">
+            <button id="theme" type="button" role="switch" aria-checked="false" aria-label="Dark page" title="Light or dark page"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7" /><path d="M10 3a7 7 0 0 1 0 14Z" /></svg></button>
+            <span class="now" data-time aria-hidden="true"></span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section id="yours">
+        <div class="text">
+          <h2>It works with your own two pictures</h2>
+          <p>Choose one for the lock screen and one for the desktop, and Segue finds a way from the first to the second. Try it here.</p>
+          <div class="slots">
+            {[['Lock screen', a], ['Desktop', b]].map(([t, img]) => (
+              <label class="slot" data-example={(img as ImageMetadata).src}>
+                <input type="file" accept="image/*" aria-label={`Picture for the ${(t as string).toLowerCase()}`} />
+                <canvas width="320" height="180"></canvas>
+                <span><b>{t as string}</b> <u>Choose</u></span>
+              </label>
+            ))}
+          </div>
+          <p class="small">Nothing is uploaded. Both pictures stay in this tab, and it still works if you go offline now.</p>
+        </div>
+        <div class="stage">
+          <button id="screen" type="button"><canvas aria-hidden="true"></canvas><span>Unlock</span></button>
+          <div class="tools">
+            <fieldset>
+              <legend class="unseen">How the first becomes the second</legend>
+              {turns.map(([v, t], i) => <label><input type="radio" name="turn" value={v} checked={i === 0} /><span>{t}</span></label>)}
+            </fieldset>
+            <button id="swap" class="link" type="button">Swap the two</button>
+          </div>
+          <p id="yours-say" class="small" role="status"></p>
+        </div>
+      </section>
+
+      <section id="library">
+        <div class="head">
+          <h2>{count} looks come with it</h2>
+          <p>Nothing here is a video. Your PC draws each one while it plays, so all {count} fit into a download of about half a megabyte. <span class="mouse">Point at one to see it unlock.</span><span class="touch">Tap one to see it unlock.</span></p>
+          <p>To use a look, copy its name. In Segue, open Library and paste the name into the search box.</p>
+        </div>
+        {styles.map((s) => (
+          <div class="style">
+            <h3>{s.title}</h3>
+            <ul class="band" aria-label={`${s.title}. Use the arrow keys to move between looks.`}>
+              {s.looks.map((l, i) => (
+                <li class="look" data-style={l.style} data-colors={l.colors.join(' ')} data-name={l.name} data-tone={l.light ? 'light' : 'dark'}>
+                  <button class="pic" type="button" tabindex={i === 0 ? 0 : -1} aria-label={`${l.name}, ${l.light ? 'light' : 'dark'}`}><img src={l.still} alt="" width="800" height="450" loading="lazy" decoding="async" /></button>
+                  <div class="cap"><span class="name">{l.name}</span><span class="do"><button type="button" data-copy>Copy name</button><button type="button" data-full>Full screen</button></span></div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+        <p class="after">Missing something? <a href={request}>Ask for a wallpaper</a>. The form is on GitHub, so your request and any pictures in it are public.</p>
+      </section>
+
+      <section id="download">
+        <h2>Get Segue</h2>
+        <div class="body">
+          <p class="big"><a class="btn" href={latest} data-get>Download for Windows 11</a> <span data-version>Under 1 MB.</span></p>
+          <p>Free and open source. It installs for your account only and needs no admin rights.</p>
+          <p>Windows will say it doesn’t know the publisher, because we have no paid certificate. Press <b>More info</b>, then <b>Run anyway</b>. If Smart App Control is on, Windows blocks Segue completely; please don’t turn that off just for this.</p>
+          <p><a href={latest}>All files and checksums</a></p>
+        </div>
+      </section>
+
+      <section id="cost">
+        <h2>What it costs your PC</h2>
+        <div class="body">
+          <p>Once the picture has settled, Segue draws nothing. It then uses 0 ms of processor time and about 8 MB of memory, or about 20 MB after the first unlock, because the graphics driver keeps a cache.</p>
+          <p>While it moves, a screen at 60 Hz leaves {FRAME.toFixed(1)} ms for each frame. This is how much of that each style takes:</p>
+          <table>
+            <caption class="unseen">Graphics time per frame while unlocking, in milliseconds</caption>
+            <tbody>
+              {[...styles].sort((x, y) => x.ms - y.ms).map((s) => <tr><th scope="row">{s.title}</th><td class="fill"><i style={`width:${((s.ms / FRAME) * 100).toFixed(1)}%`}></i></td><td>{s.ms.toFixed(1)} ms</td></tr>)}
+            </tbody>
+          </table>
+          <p class="small">Average over an unlock on one laptop: Ryzen 7 7730U with its built-in graphics, 1920 × 1080, plugged in. On battery it takes about twice as long. Your own pictures take 1.0 to 3.3 ms. We haven’t measured other PCs. <a href={`${REPO}/blob/main/docs/PERFORMANCE.md`}>All measurements</a></p>
+          <p>If your PC can’t keep up, Segue draws less while things move. It pauses while a game fills the screen.</p>
+        </div>
+      </section>
+
+      <section id="privacy">
+        <h2>Privacy</h2>
+        <div class="body">
+          <p>Segue has no account, no telemetry and no crash reports. It goes online only to look for updates, and only if you ask it to. Your pictures never leave your PC.</p>
+          <p>This page sets no cookies and counts no visitors. When you scroll to the download it asks GitHub for the newest version. <a href={`${REPO}/blob/main/PRIVACY.md`}>What Segue reads and keeps</a></p>
+        </div>
+      </section>
+
+      <section id="undo">
+        <h2>Getting your old wallpaper back</h2>
+        <div class="body">
+          <dl>
+            <dt>For now</dt><dd>Right-click Segue’s icon beside the clock and choose <b>Quit</b>. Your own lock screen picture and wallpaper come back.</dd>
+            <dt>For longer</dt><dd>In Segue’s settings, press <b>Restore my original wallpapers</b>. It stays off until you turn it on again.</dd>
+            <dt>For good</dt><dd>Uninstall it like any other app. It puts both pictures back first, then removes itself, and asks whether to delete your settings too.</dd>
+          </dl>
+          <p>One exception: if your lock screen shows Windows Spotlight, Windows gives Segue no copy of it. Segue says so, and you choose Spotlight again in Windows Settings.</p>
+        </div>
+      </section>
+
+      <section id="questions">
+        <h2>Questions</h2>
+        <div class="body">
+          <details><summary>Is my PC still locked properly?</summary><p>Yes. Windows locks it and asks for your PIN, face or password as always. Segue only sets the picture, and plays after Windows has let you in.</p></details>
+          <details><summary>Does it play over my open windows?</summary><p>No. If an app is open on a screen, that screen unlocks as usual. In Settings you can let it play anyway, or have your windows minimised so you always arrive at the desktop.</p></details>
+          <details><summary>Can I stop it?</summary><p>Any key, click or move of the mouse ends the animation at once.</p></details>
+          <details><summary>Which pictures can I use?</summary><p>JPG, PNG, BMP, GIF and TIFF. WebP, HEIC and AVIF work if Windows can open them. Segue keeps its own copies, so you can move or delete the originals.</p></details>
+          <details><summary>Does it do anything else?</summary><p>It can react a little when you plug in the charger, when the battery is low, to music and to the time of day. Each has its own switch.</p></details>
+          <details><summary>Does it run on Windows 10?</summary><p>No, only on 64-bit Windows 11.</p></details>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <ul><li><a href={REPO}>Source on GitHub</a></li><li><a href={request}>Ask for a wallpaper</a></li><li><a href={`${REPO}/issues/new/choose`}>Report a problem</a></li><li><a href={`${REPO}/blob/main/CHANGELOG.md`}>What’s new</a></li></ul>
+      <p>MIT licence. Not connected with Microsoft.</p>
+    </footer>
+
+    <script>
+      import '../scripts/theme';
+      import '../scripts/hero';
+      import '../scripts/yours';
+      import '../scripts/library';
+      import '../scripts/release';
+    </script>
+  </body>
+</html>

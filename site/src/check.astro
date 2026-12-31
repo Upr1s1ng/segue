@@ -1,0 +1,10 @@
+---
+// Hands the renderer to tools/*.mjs. Only there while developing, see astro.config.mjs.
+---
+<html><body><script>
+import { Gpu } from './gl/gpu';
+import { maps } from './gl/pair';
+import { programs } from 'virtual:segue-shaders';
+Object.assign(window, { Gpu, maps, names: Object.keys(programs) });
+document.title = 'ready';
+</script></body></html>

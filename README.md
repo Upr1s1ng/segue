@@ -4,7 +4,7 @@ Segue is a small Windows 11 app that turns your lock screen into your desktop: u
 
 ![The lock screen picture blurs, surges into motion and settles as the desktop wallpaper](docs/unlock.gif)
 
-**[Download for Windows 11](https://github.com/Upr1s1ng/segue/releases/latest)** (64-bit, under 1 MB, no admin rights needed). Windows will warn you about an unknown publisher; [here is why and what to do](#windows-says-unknown-publisher).
+**[Try it in your browser](https://segueapp.pages.dev)** or **[download it for Windows 11](https://github.com/Upr1s1ng/segue/releases/latest)** (64-bit, under 1 MB, no admin rights needed). Windows will warn you about an unknown publisher; [here is why and what to do](#windows-says-unknown-publisher).
 
 ## What it does
 
