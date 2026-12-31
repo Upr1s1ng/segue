@@ -12,6 +12,6 @@ new IntersectionObserver(async ([e], o) => {
     const rel: Release = await r.json(), setup = rel.assets.find((a) => /^Segue-[\d.]+-Setup\.exe$/.test(a.name));
     if (!setup?.browser_download_url.startsWith('https://github.com/Upr1s1ng/segue/')) return;
     box.querySelector<HTMLAnchorElement>('[data-get]')!.href = setup.browser_download_url;
-    box.querySelector('[data-version]')!.textContent = `Version ${rel.tag_name.replace(/^v/, '')}, ${Math.round(setup.size / 1024)} KB.`;
+    box.querySelector('[data-version]')!.textContent = `Version ${rel.tag_name.replace(/^v/, '')}, ${(setup.size / 1048576).toFixed(1)} MB.`;
   } catch { /* the link still works */ }
 }, { rootMargin: '600px' }).observe(box);

@@ -110,6 +110,7 @@ const data = { '@context': 'https://schema.org', '@type': 'SoftwareApplication',
             ))}
           </div>
           <p class="small">Nothing is uploaded. Both pictures stay in this tab, and it still works if you go offline now.</p>
+          <p class="small">The app has one more way that this page doesn’t: with <b>Travel</b>, a thing both pictures show, such as the Moon, moves from its old place to its new one.</p>
         </div>
         <div class="stage">
           <button id="screen" type="button"><canvas aria-hidden="true"></canvas><span>Unlock</span></button>
@@ -127,7 +128,7 @@ const data = { '@context': 'https://schema.org', '@type': 'SoftwareApplication',
       <section id="library">
         <div class="head">
           <h2>{count} looks come with it</h2>
-          <p>Nothing here is a video. Your PC draws each one while it plays, so all {count} fit into a download of about half a megabyte. <span class="mouse">Point at one to see it unlock.</span><span class="touch">Tap one to see it unlock.</span></p>
+          <p>Nothing here is a video. Your PC draws each one while it plays, so all {count} together take up less than 1 MB. <span class="mouse">Point at one to see it unlock.</span><span class="touch">Tap one to see it unlock.</span></p>
           <p>To use a look, copy its name. In Segue, open Library and paste the name into the search box.</p>
         </div>
         {styles.map((s) => (
@@ -150,6 +151,7 @@ const data = { '@context': 'https://schema.org', '@type': 'SoftwareApplication',
         <h2>Get Segue</h2>
         <div class="body">
           <p class="big"><a class="btn" href={latest} data-get>Download for Windows 11</a> <span data-version>About 5 MB.</span></p>
+          <p>Most of that is a small AI model that finds the things in your pictures. It runs on your PC, only while Segue prepares them.</p>
           <p>Free and open source. It installs for your account only and needs no admin rights.</p>
           <p>Windows will say it doesn’t know the publisher, because we have no paid certificate. Press <b>More info</b>, then <b>Run anyway</b>. If Smart App Control is on, Windows blocks Segue completely; please don’t turn that off just for this.</p>
           <p><a href={latest}>All files and checksums</a></p>
@@ -167,7 +169,7 @@ const data = { '@context': 'https://schema.org', '@type': 'SoftwareApplication',
               {[...styles].sort((x, y) => x.ms - y.ms).map((s) => <tr><th scope="row">{s.title}</th><td class="fill"><i style={`width:${((s.ms / FRAME) * 100).toFixed(1)}%`}></i></td><td>{s.ms.toFixed(1)} ms</td></tr>)}
             </tbody>
           </table>
-          <p class="small">Average over an unlock on one laptop: Ryzen 7 7730U with its built-in graphics, 1920 × 1080, plugged in. On battery it takes about twice as long. Your own pictures take 1.0 to 3.3 ms. We haven’t measured other PCs. <a href={`${REPO}/blob/main/docs/PERFORMANCE.md`}>All measurements</a></p>
+          <p class="small">Average over an unlock on one laptop: Ryzen 7 7730U with its built-in graphics, 1920 × 1080, plugged in. On battery it takes about twice as long. Your own pictures take 1.0 to 3.3 ms, or up to about 7 ms with Travel. We haven’t measured other PCs. <a href={`${REPO}/blob/main/docs/PERFORMANCE.md`}>All measurements</a></p>
           <p>If your PC can’t keep up, Segue draws less while things move. It pauses while a game fills the screen.</p>
         </div>
       </section>
