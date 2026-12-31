@@ -54,8 +54,10 @@ The pictures land in `out\draft`. A new style is one shader in `src/styles`; [AR
 
 ## Make a release
 
+Versions count up one at a time: 0.1.1, 0.1.2 and so on to 0.1.99, then 0.2.0.
+
 1. Set the version in `Cargo.toml`, run `cargo build`, and add a section to `CHANGELOG.md`.
-2. Push a tag such as `v0.6.0`.
+2. Push a tag such as `v0.1.1`.
 3. GitHub builds the installer and checksums into a **draft** release. Try it, then publish it by hand.
 
 `tools\release.ps1 -Unsigned` builds the same files here. It needs [NSIS 3](https://nsis.sourceforge.io).

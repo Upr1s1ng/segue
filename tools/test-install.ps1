@@ -1,5 +1,5 @@
 # Installs, updates and uninstalls for real, and checks that the user's own pictures come back. About a minute.
-#   powershell -File tools\test-install.ps1 -Setup dist\Segue-0.3.1-Setup.exe
+#   powershell -File tools\test-install.ps1 -Setup dist\Segue-0.1.1-Setup.exe
 # Changes the lock screen and the wallpaper for a few seconds. Run it from an ordinary terminal: inside a packaged
 # app, Windows redirects AppData and the registry. Copies of both originals go to -Keep first.
 param([Parameter(Mandatory)][string]$Setup, [string]$Keep, [string]$Report)

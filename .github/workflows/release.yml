@@ -1,4 +1,4 @@
-# A tag such as v0.6.0 builds the installer and puts it into a draft release. Publishing it is done by hand.
+# A tag such as v0.1.1 builds the installer and puts it into a draft release. Publishing it is done by hand.
 name: Release
 
 on:

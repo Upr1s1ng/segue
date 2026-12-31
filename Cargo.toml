@@ -1,6 +1,6 @@
 [package]
 name = "segue"
-version = "0.6.0"
+version = "0.1.1"
 edition = "2021"
 description = "Segue: the lock screen comes alive and settles into the desktop"
 license = "MIT"

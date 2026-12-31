@@ -17,7 +17,7 @@ Average over a whole unlock at full quality, middle of three runs. Runs differ b
 
 Your own pictures: 1.0 to 3.3 ms per frame, 12 ms for the worst single frame.
 
-On battery the same work takes about twice as long. Measured in 0.4.1 with a sharp picture filling the screen: ribbons 7.6 ms, ink 6.3 ms, blobs 4.4 ms, and 3.3, 2.6 and 2.0 ms with Gentle on. A lightly blurred frame is the most expensive: up to 13.9 ms, or 7.4 ms with Gentle on.
+On battery the same work takes about twice as long. Measured on an earlier build with a sharp picture filling the screen: ribbons 7.6 ms, ink 6.3 ms, blobs 4.4 ms, and 3.3, 2.6 and 2.0 ms with Gentle on. A lightly blurred frame is the most expensive: up to 13.9 ms, or 7.4 ms with Gentle on.
 
 Segue aims for 6 ms. Above that it draws smaller while things move, then drops to 30 frames a second. A picture at rest is always at full size.
 
@@ -29,7 +29,7 @@ Segue aims for 6 ms. Above that it draws smaller while things move, then drops t
 | At rest, after an unlock | about 20 MB | 0 ms |
 | Settings open | about 24 MB, 44 MB after the Library page | 0 ms while nothing moves |
 
-The extra memory after an unlock is a cache of the graphics driver. It did not grow over 50 unlocks in a row (0.3.1). One unlock took about 75 ms of processor time (0.3.1).
+The extra memory after an unlock is a cache of the graphics driver. It did not grow over 50 unlocks in a row, and one unlock took about 75 ms of processor time. Both were measured on an earlier build.
 
 ## Measure it yourself
 
