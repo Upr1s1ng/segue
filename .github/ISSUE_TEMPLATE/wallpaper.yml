@@ -1,0 +1,34 @@
+name: Wallpaper request
+description: Ask for a new look or a picture pair
+labels: [wallpaper]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue and every picture in it are public.** To blend two pictures of your own privately, use *My pictures* in Segue instead. Nothing leaves your PC there.
+
+        Requests are done for fun and in spare time, so not every one will be made.
+  - type: textarea
+    id: wish
+    attributes:
+      label: Describe it, or drop in two pictures
+      description: One for the lock screen, one for the desktop. A description alone is fine.
+    validations:
+      required: true
+  - type: input
+    id: mood
+    attributes:
+      label: Mood and colours
+      placeholder: Calm, dark, a little orange
+  - type: input
+    id: screen
+    attributes:
+      label: Screen size
+      placeholder: 2560x1440
+  - type: checkboxes
+    id: rights
+    attributes:
+      label: Pictures
+      options:
+        - label: I made the pictures in this request or may share them, or there are none. I know they will be public.
+          required: true

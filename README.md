@@ -1,0 +1,86 @@
+# Segue
+
+Segue is a small Windows 11 app that turns your lock screen into your desktop: unlock, and the picture starts to move, flows into your wallpaper and comes to rest.
+
+![The lock screen picture blurs, surges into motion and settles as the desktop wallpaper](docs/unlock.gif)
+
+**[Download for Windows 11](https://github.com/Upr1s1ng/segue/releases/latest)** (64-bit, under 1 MB, no admin rights needed). Windows will warn you about an unknown publisher; [here is why and what to do](#windows-says-unknown-publisher).
+
+## What it does
+
+- **Plays when you unlock to the desktop.** If an app is open on a screen, that screen simply unlocks as usual. You can change this in Settings.
+- **105 built-in looks in 12 styles**, light and dark, all drawn by your PC while they play. Nothing extra to download.
+- **Your own two pictures**, one for the lock screen and one for the desktop, with six ways to turn one into the other.
+- **Small reactions**, each with its own switch: plugging in the charger, low battery, music, time of day.
+- **Stays out of the way.** It pauses in fullscreen games, and once the picture has settled nothing is drawn until something happens.
+
+![The Library page in Settings with some of the built-in looks](docs/library.jpg)
+
+## Use your own two pictures
+
+1. Open **Segue** from the Start menu and choose **My pictures**.
+2. Drop two pictures on the window, or press a slot to browse. The left one is for the lock screen, the right one for the desktop.
+3. Drag inside a slot to choose which part shows.
+4. Leave the transition on **Auto** or pick one: Melt, Ink, Silk, Ripple, Depth or Match. Match suits two pictures of the same scene, such as day and night.
+
+Segue keeps its own copies, so you can move or delete the originals. JPG, PNG, BMP, GIF and TIFF always work; WebP, HEIC and AVIF work if Windows can open them. Your pictures never leave your PC.
+
+## What it costs your PC
+
+Measured on one laptop: Ryzen 7 7730U with its built-in graphics, one 1920×1080 screen at 60 Hz.
+
+| | |
+|---|---|
+| Processor at rest | 0 ms over several seconds |
+| Memory at rest | about 8 MB, about 20 MB after the first unlock (the graphics driver keeps a cache) |
+| Graphics time per frame, built-in looks | 2.3 to 5.1 ms, depending on the style |
+| Graphics time per frame, your own pictures | 1.0 to 3.3 ms |
+| Program size | 1.5 MB |
+
+A frame at 60 Hz has 16.7 ms. If frames cost too much, Segue lowers the size or the frame rate while things move. **Gentle** in Settings does that from the start, and if the graphics driver keeps failing Segue stops animating and shows still pictures. More in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
+## Get your old wallpaper back
+
+- **For now:** right-click the tray icon and choose **Quit**. Your own lock screen picture and wallpaper come back.
+- **For longer:** open Settings and press **Restore my original wallpapers**. Segue stays off until you turn it on again.
+
+One exception: if your lock screen used Windows Spotlight, Windows does not give Segue a copy of it. Segue tells you so, and you choose Spotlight again in *Settings > Personalisation > Lock screen*. If your desktop used a slideshow or Spotlight, check it as well.
+
+## Uninstall
+
+*Windows Settings > Apps > Installed apps > Segue > Uninstall.* This puts your old lock screen picture and wallpaper back first, then removes the program. It asks whether to delete your settings and picture copies too.
+
+## Windows says "unknown publisher"
+
+Windows only names a publisher whose certificate comes from a company it trusts. We do not have one. Downloads are either unsigned or signed with a certificate we made ourselves, and Windows treats both as unknown.
+
+- **"Windows protected your PC":** press **More info**, then **Run anyway**.
+- **Smart App Control is on:** Windows blocks the app and offers no way round it. Please do not turn that protection off just for Segue.
+- **Check your download first:** compare it with `SHA256SUMS.txt` on the release page.
+
+```powershell
+Get-FileHash .\Segue-*-Setup.exe
+```
+
+This shows that the file is the one on the release page, not that Windows trusts it. Never install our certificate as a trusted root to make the warning go away. [docs/SIGNING.md](docs/SIGNING.md) says how we plan to fix this properly.
+
+## Build it yourself
+
+You need Windows 11 and [Rust](https://rustup.rs) with the C++ build tools it asks for.
+
+```powershell
+git clone https://github.com/Upr1s1ng/segue
+cd segue
+cargo build --release
+.\target\release\segue.exe
+```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) covers the tests and the installer, [ARCHITECTURE.md](ARCHITECTURE.md) how it works.
+
+## Help and ideas
+
+[Report a bug, suggest something or ask for a wallpaper](https://github.com/Upr1s1ng/segue/issues/new/choose). Segue has no accounts and never goes online; [PRIVACY.md](PRIVACY.md) lists what it reads and keeps.
+
+[MIT licence](LICENSE). Not connected with Microsoft.
+
+<sub>Built with help from Claude.</sub>

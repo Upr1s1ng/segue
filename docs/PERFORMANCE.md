@@ -1,0 +1,41 @@
+# Performance
+
+All numbers come from one laptop: AMD Ryzen 7 7730U with built-in Radeon graphics, 1920×1080 at 60 Hz, on mains power unless noted. Other PCs will differ. We have not measured a separate graphics card, a 4K screen or two real monitors.
+
+## Graphics time per frame
+
+Average over a whole unlock at full quality, middle of three runs. Runs differ by up to two times, because the graphics chip changes its speed.
+
+| Style | ms | Style | ms |
+|---|---|---|---|
+| Ribbons | 5.1 | Glass | 3.7 |
+| Blobs | 2.9 | Dunes | 3.3 |
+| Ink | 4.4 | Threads | 2.9 |
+| Aurora | 4.2 | Contours | 2.4 |
+| Paper | 3.8 | Stars | 3.0 |
+| Chrome | 2.9 | Dots | 2.3 |
+
+Your own pictures: 1.0 to 3.3 ms per frame, 12 ms for the worst single frame.
+
+On battery the same work takes about twice as long. Measured in 0.4.1 with a sharp picture filling the screen: ribbons 7.6 ms, ink 6.3 ms, blobs 4.4 ms, and 3.3, 2.6 and 2.0 ms with Gentle on. A lightly blurred frame is the most expensive: up to 13.9 ms, or 7.4 ms with Gentle on.
+
+Segue aims for 6 ms. Above that it draws smaller while things move, then drops to 30 frames a second. A picture at rest is always at full size.
+
+## Memory and processor
+
+| | Private memory | Processor |
+|---|---|---|
+| At rest, before the first unlock | 7.9 MB, 8.4 MB with your own pictures | 0 ms |
+| At rest, after an unlock | about 20 MB | 0 ms |
+| Settings open | about 24 MB, 44 MB after the Library page | 0 ms while nothing moves |
+
+The extra memory after an unlock is a cache of the graphics driver. It did not grow over 50 unlocks in a row (0.3.1). One unlock took about 75 ms of processor time (0.3.1).
+
+## Measure it yourself
+
+```powershell
+cargo test --profile quick cost -- --ignored --nocapture --test-threads=1
+powershell -File tools\soak.ps1 -Exe target\release\segue.exe -Cycles 10
+```
+
+The second one plays previews on your screen. Quit Segue first and leave the PC alone while it runs.

@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # GitHub's PCs have no graphics card. The pixel tests run on the processor (WARP) instead.
+  SEGUE_SOFT: 1
+
+jobs:
+  test:
+    name: Tests, ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: logic and settings, args: "--skip gfx::" }
+          - { name: "pixels 1", args: "gfx::", styles: "ribbons,blobs,ink,aurora" }
+          - { name: "pixels 2", args: "gfx::", styles: "paper,chrome,glass,dunes" }
+          - { name: "pixels 3", args: "gfx::", styles: "threads,contours,stars,dots" }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Tests
+        env:
+          STYLES: ${{ matrix.styles }}
+        run: cargo test --locked --profile quick --bin segue -- --nocapture ${{ matrix.args }}
+      - name: What was not tested
+        shell: pwsh
+        run: |
+          "Not run here: anything on a real graphics card, a real screen or the real lock screen. Those tests are marked ``ignore``; see CONTRIBUTING.md." >> $env:GITHUB_STEP_SUMMARY
+
+  build:
+    name: Lint, build and pack
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: choco install nsis -y --no-progress
+      - name: Installer, unsigned
+        shell: pwsh
+        run: ./tools/release.ps1 -Unsigned
+      - uses: actions/upload-artifact@v7
+        with:
+          name: segue-unsigned
+          path: |
+            dist/*.exe
+            dist/SHA256SUMS.txt

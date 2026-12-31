@@ -1,0 +1,83 @@
+#![windows_subsystem = "windows"]
+//! Segue: the lock screen comes alive and settles into the desktop.
+mod album;
+mod app;
+mod budget;
+mod canvas;
+mod controls;
+mod engine;
+mod faults;
+mod gfx;
+mod layout;
+mod library;
+mod lockscreen;
+mod log;
+mod music;
+mod pair;
+mod palette;
+mod panel;
+mod safety;
+mod settings;
+mod setup;
+mod shelf;
+mod startup;
+mod studio;
+mod tray;
+mod uia;
+mod unlock;
+mod wallpaper;
+mod watchdog;
+mod win;
+
+use win::Cmd;
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Hand a command to the copy that is already running.
+fn tell(c: Cmd) -> Result<()> {
+    unsafe { PostMessageW(Some(FindWindowW(win::MAIN_CLASS, None)?), win::WM_CMD, WPARAM(c as usize), LPARAM(0)) }
+}
+
+fn run() -> Result<()> {
+    unsafe {
+        // A test on made-up monitors may run beside the user's own Segue, and beside others with another data folder.
+        let aside = win::test_screens().map(|_| log::dir().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let name = aside.map_or("Local\\SegueSingleInstance".into(), |n| format!("Local\\SegueOffscreenTest-{n}"));
+        let _one = CreateMutexW(None, true, &HSTRING::from(name))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            log!("already running, leaving");
+            return Ok(());
+        }
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        app::App::new()?.run()
+    }
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|p| log!("crash: {p}")));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.first().map(String::as_str) {
+        None => run(),
+        Some("--watchdog") => watchdog::run(&args[1..]),
+        Some("--preview") => tell(Cmd::Preview),
+        Some("--pause") => tell(Cmd::Pause),
+        Some("--quit") => tell(Cmd::Quit),
+        Some("--settings") => panel::run(),
+        Some("--look") => safety::look(),
+        Some("--pictures") => album::work(&args[1..]),
+        Some("--stop") => setup::stop(),
+        Some("--give-back") => match setup::give_back() {
+            Ok(true) => Ok(()),
+            Ok(false) => std::process::exit(2),
+            Err(e) => Err(e),
+        },
+        Some(_) => Err(E_INVALIDARG.into()),
+    };
+    if let Err(e) = r {
+        log!("stopped: {e}");
+        std::process::exit(1);
+    }
+}

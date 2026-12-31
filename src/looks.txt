@@ -1,0 +1,105 @@
+ribbons 10162b e85d4a f6b88a 3e6cb8 Harbour
+ribbons 091422 2ebe96 96e8be 545ccc Lagoon
+ribbons 1c0f1a d6336c ffb38a 7b2d8b Velvet
+ribbons 0f0f12 c9a227 f2e2b0 6b5b3a Brass
+ribbons 0c1a14 3f8f5b cfe08a 1f5c57 Fern
+ribbons f3efe8 e07a5f f2cc8f 3d6d8c Picnic
+ribbons eef1f6 8fa8dc f3b8c8 5b6fb5 Hydrangea
+ribbons 101114 8d99ae edf2f4 4a5568 Graphite
+blobs 0c2b2e f28c28 1f9e8f f4d58d Tangerine
+blobs 1c0e14 e24830 faaa46 962854 Ember
+blobs 101030 6a5cff ff6fb5 38c6f4 Arcade
+blobs 0d1b12 7bc74d f4f1a1 2a9d6f Lime
+blobs 141414 e8e6e1 9aa0a6 d9a05b Pebble
+blobs f4ece4 ff8a7a ffc977 86b8e0 Sorbet
+blobs e9eef0 5aa9a2 f2a48c f3d9a4 Seaglass
+blobs f3eef8 a88be0 f4a6c8 8ec5f0 Bubblegum
+blobs 0a1626 1d6fd1 7fd6ff 2f3fa8 Deep water
+ink dde6e6 1d3a8a c02f4e 127c86 Paper and ink
+ink f2ebdf 2b2a33 b5482e 6d6a5f Sumi
+ink eef0e6 1f6b4a 8fae3a 0f4c5c Moss
+ink f6e9ec a5265e e8804c 5a2a82 Peony
+ink e8eef7 2456c4 23a0c9 6a4bc4 Fountain
+ink 0a0e1a 3f7bff b14cff 28d6c4 Neon tide
+ink 140b10 ff5a3c ffb347 c2255c Lava
+ink 0b1414 4fd1a5 c7f2a4 2a7f9e Glow worm
+ink 101013 d8d4cc 8b93a7 b08968 Ash
+aurora 07111f 35d49a 3f8fd8 9a5fd6 Northern
+aurora 0d0a1c ff6f91 b14cd8 4a3fc0 Solar flare
+aurora 071a1c 7df0c0 2fb0b8 1f5f9e Glacier
+aurora 120b12 ffb066 e0567a 6b3fa0 Afterglow
+aurora 080c1e 6fb4ff 5f6bf0 b06fe8 Polar
+aurora 0c1410 c6f06a 3fbf74 1c7a80 Firefly
+aurora e9eef5 6fc3b0 7fa6e6 c79be0 Pearl
+aurora f6ece6 f08f7c f2b56b b893d6 Shell
+aurora eef3ea 8fbf6a 5fb5a5 7f9fd0 Spring mist
+paper f3d9c0 f2a65a c8553d 2d3047 Sunrise
+paper dfe9ec 9cc4c9 4f8a94 1f3f4f Fjord
+paper f5e6e8 f0a6a0 b8627d 4a2c4f Rosewood
+paper eef0dc c9cf8a 7a9a5a 2f4a3a Meadow
+paper e8e4f3 b9a7e0 7a6bb8 2f2b55 Lavender
+paper 151a33 f2b9a6 5a4a86 0d1022 Moonrise
+paper 0f2226 d5e6d6 2f7a78 07161a Night lake
+paper 2a1420 ff8f5e a33a52 170b14 Canyon
+paper f7f3ea e6d3b0 b79a72 5e5344 Oat
+chrome 0d0f16 8fa0c0 e8eef8 6f7fa8 Mercury
+chrome 160e0a d79a6a ffe3c2 a8623f Copper
+chrome 100a1a 9a6bff ffc2ec 3fa8ff Oil slick
+chrome 0f1010 e0b354 fff0c4 a87a2c Gold
+chrome 061614 3fc0a8 d9fff0 2a78a8 Petrol
+chrome 1a0a12 f2688c ffd9d0 8f4fd0 Rose metal
+chrome b4bdcb e4eaf3 ffffff ccd6e6 Silver
+chrome cdb6bd f8e0e2 ffffff e2cdec Blush
+glass 10131f ff7a50 6c5ce7 ffc48a Lantern
+glass 0a1420 28c0b0 2f6fe0 b8f0c8 Aquarium
+glass 170d1c ff4f8b 7a3ff0 ffb070 Nightclub
+glass 101411 b8d84a 1f8f6a f2eeb0 Greenhouse
+glass 121212 f0e6d8 8a8f98 e0a070 Frost
+glass f1ece6 ff9f7a f6c9a8 8fb0e8 Apricot
+glass e8eff2 6fb8d8 b0dcd8 f4c0b0 Morning
+glass f2edf7 b79cf0 f5b5d2 8fc7f2 Orchid
+glass 0c0f24 3f5cff 8f3fe0 5fe0ff Ultramarine
+dunes 3a1f2b b4532f e89a5b f8d9a8 Sahara
+dunes 05081a 101e44 243f78 4c6fae Moonlit
+dunes 0c060c 3a1426 6a2c36 a85c4c Nightfall
+dunes 2a1730 7a3a78 d9789a f8ccc0 Dusk
+dunes 5a4a42 b09a86 dccab4 f6ecdc White sands
+dunes 2a0f12 8a2a20 d05a34 f4a868 Mars
+dunes 10282a 2f6e68 7fb8a0 e0ecc8 Oasis
+dunes 6a7a8c a8b8c8 d4dee8 f8fafc Snowfield
+dunes 6b4a52 c9918c ecc4b4 fdeee2 Pink salt
+threads 0e1220 ff8a5c ffd08a 6f7dff Loom
+threads 0a1614 4fe0b0 c8f59a 3f8fd8 Jade
+threads 160d18 ff5f8f ffb0a0 a05cff Sari
+threads 111111 f2f0ea b8b4aa d8a860 Piano
+threads 0d0f1e 5f8cff 9fd8ff c07cff Harp
+threads f4efe6 c8553d d9a441 3d5a80 Linen
+threads eef2f4 2a6f97 5fb0b8 8a6fc0 Denim
+threads f6ecee b03a6a e07a5f 6a4c93 Embroidery
+threads 14100a f0b840 fff0c0 b86a30 Honey
+contours 0e1422 4f86d8 8fd8d0 ffd08a Ridge
+contours 0c1a18 2fa888 a8d878 ffe08a Valley
+contours 180f1c 8f4fc8 f0648c ffc08a Volcano
+contours 101012 7a7f88 c8ccd2 ffffff Pencil
+contours 0a1420 2f6fd8 3fc0e8 d0f8ff Reef
+contours f3efe4 6f9a8a c08a4a a8483a Atlas
+contours eef2f6 6a9ad0 4a6ab8 3a3f8a Blueprint
+contours f5ece8 d89a8a b85f7a 6a3a6a Clay
+contours 1a120c b06a38 f0a850 fff0c0 Bronze
+stars 070a18 5a6fd6 d08ab8 ffd9a8 Milky way
+stars 05100f 1f8f88 5fd0a0 e8ffd0 Emerald sky
+stars 10060e c03a5a f08a4a ffe0b0 Red giant
+stars 08081a 6a3fe0 c04fe0 a0d8ff Nebula
+stars 0a0a0c 6a7080 a8a4a0 ffffff Silver night
+stars 040c1c 2060c0 40b0e0 f0f8ff Winter
+stars 0e0a06 a86a30 e0a850 fff0d0 Amber night
+stars 1c2444 7a8ae0 e8a0b8 ffe8c8 Blue hour
+dots 10151f ff7f6a ffd27a 4fa3d9 Marquee
+dots 0c1614 3fc89a d8f58a 2f7f9a Mint
+dots 140c1c f0508c ffb88a 7a4fe0 Disco
+dots 111111 d0ccc4 ffffff 6f7078 Newsprint
+dots 0a1024 4f7cff a8e0ff 5a4fc8 Signal
+dots f3eee6 e0604a f0a840 5a8fb0 Pop
+dots eef1f4 3f6fc0 5fb0d0 a8b4d0 Porthole
+dots f4ecee c8507a f08a70 b8a0d0 Raspberry
+dots 1a100a f08a30 ffe0a0 a8502a Amber

@@ -1,0 +1,17 @@
+/target
+/logs
+/backup
+/out
+PROJECT_MEMORY.md
+/dist
+/design
+
+# Private or generated, wherever it turns up
+*.log
+*.img
+*.pfx
+*.pvk
+*.key
+.env*
+settings.txt
+wallpaper-original.txt

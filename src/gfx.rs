@@ -1,0 +1,1408 @@
+//! One Direct3D 11 device and the fluid shaders, drawing to any number of surfaces.
+use crate::engine::Look;
+use crate::log;
+use crate::pair::{Img, Maps, Pics, Turn};
+use crate::palette::linear;
+use crate::settings::{Paint, Style};
+use std::cell::{Cell, RefCell};
+use std::mem::size_of;
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+
+/// Blur radius on a 1080 px high screen.
+const BLUR_PX: f32 = 60.0;
+
+#[repr(C)]
+#[derive(Default)]
+struct Params {
+    res: [f32; 2],
+    clock: f32,
+    pose: f32,
+    energy: f32,
+    beat: f32,
+    wave: [f32; 2],
+    colors: [[f32; 4]; 4],
+    /// red, green, blue, saturation, light
+    tone: [f32; 5],
+    blur: f32,
+    alpha: f32,
+    taps: f32,
+    /// Share of the source texture that holds the picture.
+    part: [f32; 2],
+    lod: f32,
+    pad: f32,
+}
+
+/// What an overlay pass reads and how. The default is a plain, sharp copy.
+struct From<'a> {
+    tex: Option<&'a ID3D11ShaderResourceView>,
+    /// Radius as a share of `BLUR_PX`.
+    blur: f32,
+    taps: f32,
+    lod: f32,
+    part: [f32; 2],
+}
+
+impl<'a> From<'a> {
+    fn sharp(tex: &'a ID3D11ShaderResourceView, lod: f32, part: [f32; 2]) -> Self {
+        Self { tex: Some(tex), blur: 0.0, taps: 0.0, lod, part }
+    }
+}
+
+/// How much work a frame may be.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quality {
+    /// Share of the full width and height that is really drawn, up to 1.
+    pub scale: f32,
+    /// Fewer samples for the blur.
+    pub light: bool,
+    /// Every pixel at full size, for the frame that takes over from the lock screen.
+    pub exact: bool,
+}
+
+impl Quality {
+    #[cfg(test)]
+    pub const EXACT: Self = Self { scale: 1.0, light: false, exact: true };
+    pub const FULL: Self = Self { scale: 1.0, light: false, exact: false };
+}
+
+pub struct Gfx {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    factory: IDXGIFactory2,
+    dcomp: IDCompositionDevice,
+    vs: ID3D11VertexShader,
+    cells: ID3D11ShaderResourceView,
+    /// In the order of `Style::ALL`. Made when first drawn, and `shed` lets go of those no longer in use.
+    styles: RefCell<[Option<Program>; Style::ALL.len()]>,
+    ps_overlay: ID3D11PixelShader,
+    cb: ID3D11Buffer,
+    smp: ID3D11SamplerState,
+    blend: ID3D11BlendState,
+    clock: Clock,
+    /// In the order of `Turn::ALL`
+    turns: [ID3D11PixelShader; 6],
+    /// Only while something moves: at rest the pictures are where they are shown and nowhere else.
+    pairs: RefCell<Vec<Pair>>,
+}
+
+/// What draws one style.
+#[derive(Clone)]
+struct Program {
+    ps: ID3D11PixelShader,
+    /// Only for a style that works something out once per frame.
+    vs: Option<ID3D11VertexShader>,
+}
+
+macro_rules! code {
+    ($($name:literal)*) => { [$(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cso"))),*] };
+}
+
+/// In the order of `Style::ALL`
+static STYLES: [&[u8]; Style::ALL.len()] = code!("ribbons" "blobs" "ink" "aurora" "paper" "chrome" "glass" "dunes" "threads" "contours" "stars" "dots");
+
+/// The user's two pictures on the GPU for one size of screen, and the maps that lead one into the other.
+struct Pair {
+    pics: Pics,
+    size: (u32, u32),
+    turn: Turn,
+    a: ID3D11ShaderResourceView,
+    rest: [Option<ID3D11ShaderResourceView>; 4],
+}
+
+/// Times one frame on the GPU itself, and tells when the GPU is through with it.
+struct Clock {
+    span: ID3D11Query,
+    from: ID3D11Query,
+    to: ID3D11Query,
+    open: Cell<bool>,
+    ms: Cell<Option<f64>>,
+}
+
+impl Clock {
+    fn new(dev: &ID3D11Device) -> Result<Self> {
+        let query = |q| {
+            let mut out = None;
+            unsafe { dev.CreateQuery(&D3D11_QUERY_DESC { Query: q, MiscFlags: 0 }, Some(&mut out))? };
+            made(out)
+        };
+        Ok(Self { span: query(D3D11_QUERY_TIMESTAMP_DISJOINT)?, from: query(D3D11_QUERY_TIMESTAMP)?, to: query(D3D11_QUERY_TIMESTAMP)?, open: Cell::new(false), ms: Cell::new(None) })
+    }
+}
+
+/// A window's swap chain. Dropping it detaches it from the window.
+pub struct Surface {
+    swap: IDXGISwapChain1,
+    back: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    size: (u32, u32),
+    /// Smaller pictures are drawn here first. Only while something moves.
+    work: RefCell<Option<(ID3D11RenderTargetView, ID3D11ShaderResourceView)>>,
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+}
+
+/// The scene as a texture, so it can be blurred. What a blur is going to wipe out anyway is never drawn:
+/// the wider the blur, the smaller the scene, straight into a lower mip level.
+struct Film {
+    picture: ID3D11Texture2D,
+    scene: ID3D11ShaderResourceView,
+    /// Every mip level on its own: to draw into, and to read from.
+    steps: Vec<(ID3D11RenderTargetView, ID3D11ShaderResourceView)>,
+    /// Finished blur at half and at a quarter of the size. A wide blur has no detail to lose.
+    soft: [ID3D11RenderTargetView; 2],
+    softs: ID3D11ShaderResourceView,
+    size: (u32, u32),
+    /// What it holds now, so a picture that stands still is drawn only once.
+    holds: Cell<Option<Held>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Held {
+    paint: Paint,
+    look: Look,
+    step: usize,
+    soft: Option<usize>,
+    part: [f32; 2],
+    light: bool,
+    exact: bool,
+}
+
+pub struct Overlay {
+    surface: Surface,
+    film: Film,
+}
+
+/// The fluid as a picture inside the settings window.
+pub struct Pane {
+    film: Film,
+    rtv: ID3D11RenderTargetView,
+    pub picture: ID3D11Texture2D,
+}
+
+impl Surface {
+    pub fn back(&self) -> &ID3D11Texture2D {
+        &self.back
+    }
+
+    /// Nothing moves any more.
+    pub fn rest(&self) {
+        self.work.take();
+    }
+}
+
+impl Overlay {
+    /// The scene is in there sharp, not only as much of it as the blur needs.
+    pub fn sharp(&self) -> bool {
+        self.film.holds.get().is_some_and(|h| h.step == 0)
+    }
+}
+
+/// How to blur what the film holds.
+fn blurred<'a>(f: &'a Film, h: &Held) -> From<'a> {
+    let px = h.look.blur * BLUR_PX * f.size.1 as f32 / 1080.0;
+    // A small circle is full with fewer samples, which counts where every pixel is worked out. Where they are further
+    // apart they read a smaller copy, so none of the picture is skipped.
+    let taps = match h {
+        _ if h.exact || (h.step > 0 && !h.light) => 48.0,
+        _ => (4.0f32 * px).clamp(10.0, if h.light { 16.0 } else { 48.0 }),
+    };
+    let lod = if px < 0.12 { 0.0 } else { (px * (std::f32::consts::PI / taps.floor()).sqrt()).log2().max(h.step as f32) };
+    From { tex: Some(&f.scene), blur: h.look.blur, taps, lod, part: h.part }
+}
+
+fn bytes<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as _, size_of_val(v)) }
+}
+
+fn made<T>(v: Option<T>) -> Result<T> {
+    v.ok_or_else(|| Error::from_hresult(E_POINTER))
+}
+
+/// 256 x 256 noise cells, each with the random values of its four corners. One read instead of four hashes.
+fn cells(dev: &ID3D11Device) -> Result<ID3D11ShaderResourceView> {
+    let hash = |x: u32, y: u32| {
+        let mut h = (x & 255).wrapping_mul(0x9E37_79B1) ^ (y & 255).wrapping_mul(0x85EB_CA77);
+        h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 13;
+        ((h & 0xFF_FFFF) >> 16) as u8
+    };
+    let px: Vec<[u8; 4]> = (0..256 * 256).map(|i| (i % 256, i / 256)).map(|(x, y)| [hash(x, y), hash(x + 1, y), hash(x, y + 1), hash(x + 1, y + 1)]).collect();
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 256,
+        Height: 256,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        ..Default::default()
+    };
+    let data = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: 1024, SysMemSlicePitch: 0 };
+    let (mut t, mut s) = (None, None);
+    unsafe {
+        dev.CreateTexture2D(&desc, Some(&data), Some(&mut t))?;
+        dev.CreateShaderResourceView(&made(t)?, None, Some(&mut s))?;
+    }
+    made(s)
+}
+
+impl Gfx {
+    /// `lost` is signalled when Windows takes the GPU away, even while we are idle.
+    /// `soft`: the processor does all the work and the GPU is left alone.
+    pub fn new(lost: HANDLE, soft: bool) -> Result<Self> {
+        // `SEGUE_SOFT=1` runs the tests where there is no graphics card, as on GitHub.
+        #[cfg(test)]
+        let soft = soft || std::env::var_os("SEGUE_SOFT").is_some();
+        unsafe {
+            let (mut dev, mut ctx) = (None, None);
+            D3D11CreateDevice(
+                None,
+                if soft { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE },
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )?;
+            let (dev, ctx) = (made(dev)?, made(ctx)?);
+            dev.cast::<ID3D11Device4>()?.RegisterDeviceRemovedEvent(lost)?;
+            let dxgi: IDXGIDevice1 = dev.cast()?;
+            dxgi.SetMaximumFrameLatency(1)?; // Windows would let three pile up
+            let factory = dxgi.GetAdapter()?.GetParent()?;
+            let dcomp = DCompositionCreateDevice(&dxgi.cast::<IDXGIDevice>()?)?;
+
+            let (mut vs, mut over, mut cb, mut smp, mut blend) = (None, None, None, None, None);
+            dev.CreateVertexShader(include_bytes!(concat!(env!("OUT_DIR"), "/vs.cso")), None, Some(&mut vs))?;
+            dev.CreatePixelShader(include_bytes!(concat!(env!("OUT_DIR"), "/overlay.cso")), None, Some(&mut over))?;
+            let turn = |code: &[u8]| {
+                let mut p = None;
+                dev.CreatePixelShader(code, None, Some(&mut p))?;
+                made(p)
+            };
+            let turns = [
+                turn(include_bytes!(concat!(env!("OUT_DIR"), "/melt.cso")))?,
+                turn(include_bytes!(concat!(env!("OUT_DIR"), "/bleed.cso")))?,
+                turn(include_bytes!(concat!(env!("OUT_DIR"), "/silk.cso")))?,
+                turn(include_bytes!(concat!(env!("OUT_DIR"), "/rings.cso")))?,
+                turn(include_bytes!(concat!(env!("OUT_DIR"), "/depth.cso")))?,
+                turn(include_bytes!(concat!(env!("OUT_DIR"), "/match.cso")))?,
+            ];
+            let bd = D3D11_BUFFER_DESC {
+                ByteWidth: size_of::<Params>() as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            dev.CreateBuffer(&bd, None, Some(&mut cb))?;
+            let sd = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_MIRROR,
+                AddressV: D3D11_TEXTURE_ADDRESS_MIRROR,
+                AddressW: D3D11_TEXTURE_ADDRESS_MIRROR,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            dev.CreateSamplerState(&sd, Some(&mut smp))?;
+            // Premultiplied "over", for fading one style into another.
+            let mut bs = D3D11_BLEND_DESC::default();
+            bs.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            dev.CreateBlendState(&bs, Some(&mut blend))?;
+            Ok(Self {
+                factory,
+                dcomp,
+                vs: made(vs)?,
+                cells: cells(&dev)?,
+                styles: Default::default(),
+                turns,
+                pairs: RefCell::new(vec![]),
+                ps_overlay: made(over)?,
+                cb: made(cb)?,
+                smp: made(smp)?,
+                blend: made(blend)?,
+                clock: Clock::new(&dev)?,
+                dev,
+                ctx,
+            })
+        }
+    }
+
+    fn program(&self, s: Style) -> Result<Program> {
+        if let Some(p) = &self.styles.borrow()[s as usize] {
+            return Ok(p.clone());
+        }
+        let (mut ps, mut vs) = (None, None);
+        unsafe {
+            self.dev.CreatePixelShader(STYLES[s as usize], None, Some(&mut ps))?;
+            if s == Style::Blobs {
+                self.dev.CreateVertexShader(include_bytes!(concat!(env!("OUT_DIR"), "/vs_blobs.cso")), None, Some(&mut vs))?;
+            }
+        }
+        let p = Program { ps: made(ps)?, vs };
+        self.styles.borrow_mut()[s as usize] = Some(p.clone());
+        Ok(p)
+    }
+
+    /// Free the shaders of all styles but these.
+    pub fn shed(&self, used: &[Style]) {
+        self.styles.borrow_mut().iter_mut().zip(Style::ALL).filter(|(_, s)| !used.contains(s)).for_each(|(p, _)| *p = None);
+    }
+
+    /// Hand over the two pictures for screens of this size.
+    pub fn load(&self, pics: &Pics, a: &Img, b: &Img, m: &Maps) -> Result<()> {
+        let mut all = self.pairs.borrow_mut();
+        // Two monitors of different shape may suit different turns, but they play the same one.
+        let turn = all.iter().find(|p| p.pics == *pics).map_or(m.play(pics.turn), |p| p.turn);
+        let new = Pair {
+            pics: *pics,
+            size: (a.w, a.h),
+            turn,
+            a: self.picture(a)?,
+            rest: [
+                Some(self.picture(b)?),
+                Some(self.fixed(m.w, m.h, DXGI_FORMAT_R16G16B16A16_UNORM, &[bytes(&m.arrive)])?),
+                Some(self.fixed(m.w, m.h, DXGI_FORMAT_R16G16B16A16_UNORM, &[bytes(&m.relief)])?),
+                Some(self.fixed(m.w, m.h, DXGI_FORMAT_R16G16B16A16_SNORM, &[bytes(&m.shift)])?),
+            ],
+        };
+        all.push(new);
+        Ok(())
+    }
+
+    pub fn has(&self, pics: &Pics, size: (u32, u32)) -> bool {
+        self.pairs.borrow().iter().any(|p| p.pics == *pics && p.size == size)
+    }
+
+    /// Free all pictures but these.
+    pub fn keep(&self, pics: &[Pics]) {
+        self.pairs.borrow_mut().retain(|p| pics.contains(&p.pics));
+    }
+
+    /// With smaller copies made on the processor: see `shoot` for why never by the driver.
+    fn picture(&self, i: &Img) -> Result<ID3D11ShaderResourceView> {
+        let mut levels = vec![i.px.clone()];
+        let (mut w, mut h) = (i.w as usize, i.h as usize);
+        while w > 1 || h > 1 {
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            let big = &levels[levels.len() - 1];
+            let mut px = Vec::with_capacity(nw * nh * 4);
+            for y in 0..nh {
+                for x in 0..nw {
+                    for c in 0..4 {
+                        let at = |dx: usize, dy: usize| big[((y * 2 + dy).min(h - 1) * w + (x * 2 + dx).min(w - 1)) * 4 + c] as u32;
+                        px.push(((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8);
+                    }
+                }
+            }
+            levels.push(px);
+            (w, h) = (nw, nh);
+        }
+        self.fixed(i.w, i.h, DXGI_FORMAT_B8G8R8A8_UNORM, &levels.iter().map(|l| l.as_slice()).collect::<Vec<_>>())
+    }
+
+    /// A texture that never changes, one slice of bytes per mip level.
+    fn fixed(&self, w: u32, h: u32, format: DXGI_FORMAT, levels: &[&[u8]]) -> Result<ID3D11ShaderResourceView> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: levels.len() as u32,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let data: Vec<_> = levels
+            .iter()
+            .enumerate()
+            .map(|(n, l)| D3D11_SUBRESOURCE_DATA { pSysMem: l.as_ptr() as _, SysMemPitch: l.len() as u32 / (h >> n).max(1), SysMemSlicePitch: 0 })
+            .collect();
+        let (mut t, mut s) = (None, None);
+        unsafe {
+            self.dev.CreateTexture2D(&desc, Some(data.as_ptr()), Some(&mut t))?;
+            self.dev.CreateShaderResourceView(&made(t)?, None, Some(&mut s))?;
+        }
+        made(s)
+    }
+
+    pub fn lost(&self) -> bool {
+        unsafe { self.dev.GetDeviceRemovedReason().is_err() }
+    }
+
+    /// Everything between `start` and `stop` is one frame. Only start one when the GPU is not `busy`.
+    pub fn start(&self) {
+        unsafe {
+            self.ctx.Begin(&self.clock.span);
+            self.ctx.End(&self.clock.from);
+        }
+    }
+
+    pub fn stop(&self) {
+        unsafe {
+            self.ctx.End(&self.clock.to);
+            self.ctx.End(&self.clock.span);
+        }
+        self.clock.open.set(true);
+    }
+
+    /// Whether the GPU still has a frame of ours to finish. Never waits.
+    pub fn busy(&self) -> bool {
+        let c = &self.clock;
+        if !c.open.get() {
+            return false;
+        }
+        // "Not yet" is a success code too, so look at whether anything was written.
+        let mut d = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+        let (mut a, mut b) = (0u64, 0u64);
+        let got = unsafe {
+            self.ctx
+                .GetData(&c.span, Some(&mut d as *mut _ as _), size_of_val(&d) as u32, 0)
+                .and_then(|_| self.ctx.GetData(&c.from, Some(&mut a as *mut _ as _), 8, 0))
+                .and_then(|_| self.ctx.GetData(&c.to, Some(&mut b as *mut _ as _), 8, 0))
+        };
+        if got.is_ok() && (d.Frequency == 0 || a == 0 || b == 0) {
+            return true; // an error means the GPU is gone, and then nothing is left to wait for
+        }
+        c.open.set(false);
+        c.ms.set((!d.Disjoint.as_bool() && d.Frequency > 0 && b >= a).then(|| (b - a) as f64 * 1000.0 / d.Frequency as f64));
+        false
+    }
+
+    /// What the last finished frame cost, once.
+    pub fn cost(&self) -> Option<f64> {
+        self.clock.ms.take()
+    }
+
+    /// What Windows says about the loss.
+    pub fn reason(&self) -> String {
+        unsafe { self.dev.GetDeviceRemovedReason() }.map_or_else(|e| e.to_string(), |_| "only pretended".into())
+    }
+
+    pub fn surface(&self, hwnd: HWND, w: u32, h: u32) -> Result<Surface> {
+        unsafe {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w,
+                Height: h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                ..Default::default()
+            };
+            let swap = self.factory.CreateSwapChainForComposition(&self.dev, &desc, None)?;
+            let target = self.dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = self.dcomp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            target.SetRoot(&visual)?;
+            self.dcomp.Commit()?;
+            let back: ID3D11Texture2D = swap.GetBuffer(0)?;
+            let mut rtv = None;
+            self.dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
+            Ok(Surface { swap, back, rtv: made(rtv)?, size: (w, h), work: RefCell::new(None), _target: target, _visual: visual })
+        }
+    }
+
+    /// Something to draw into. With all mip `levels` (0) it can be blurred cheaply.
+    fn texture(&self, w: u32, h: u32, levels: u32) -> Result<(ID3D11Texture2D, ID3D11RenderTargetView)> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: levels,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            ..Default::default()
+        };
+        let (mut t, mut r) = (None, None);
+        unsafe {
+            self.dev.CreateTexture2D(&desc, None, Some(&mut t))?;
+            let t = made(t)?;
+            self.dev.CreateRenderTargetView(&t, None, Some(&mut r))?;
+            Ok((t, made(r)?))
+        }
+    }
+
+    pub fn device(&self) -> &ID3D11Device {
+        &self.dev
+    }
+
+    /// Something to draw into that is not a window.
+    pub fn canvas(&self, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+        Ok(self.texture(w, h, 1)?.0)
+    }
+
+    fn film(&self, w: u32, h: u32) -> Result<Film> {
+        let target = |t: &ID3D11Texture2D, level: u32| {
+            let mut r = None;
+            let d = D3D11_RENDER_TARGET_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: level } },
+            };
+            unsafe { self.dev.CreateRenderTargetView(t, Some(&d), Some(&mut r))? };
+            made(r)
+        };
+        let view = |t: &ID3D11Texture2D, level: u32, levels: u32| {
+            let mut v = None;
+            let d = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: level, MipLevels: levels } },
+            };
+            unsafe { self.dev.CreateShaderResourceView(t, Some(&d), Some(&mut v))? };
+            made(v)
+        };
+        let (w, h) = (w.max(8), h.max(8));
+        let (picture, _) = self.texture(w, h, 0)?;
+        let (blurred, _) = self.texture(w / 2, h / 2, 2)?;
+        let levels = w.max(h).ilog2() + 1;
+        let step = |i| -> Result<_> { Ok((target(&picture, i)?, view(&picture, i, 1)?)) };
+        Ok(Film {
+            scene: view(&picture, 0, u32::MAX)?,
+            steps: (0..levels).map(step).collect::<Result<_>>()?,
+            soft: [target(&blurred, 0)?, target(&blurred, 1)?],
+            softs: view(&blurred, 0, u32::MAX)?,
+            size: (w, h),
+            holds: Cell::new(None),
+            picture,
+        })
+    }
+
+    pub fn pane(&self, w: u32, h: u32) -> Result<Pane> {
+        let (picture, rtv) = self.texture(w, h, 1)?;
+        Ok(Pane { film: self.film(w, h)?, rtv, picture })
+    }
+
+    pub fn draw_pane(&self, p: &Pane, paint: &Paint, old: Option<(&Paint, f32)>, l: &Look, q: Quality) {
+        unsafe { self.ctx.ClearState() }; // Direct2D shares this context
+        self.shoot(&p.film, paint, old, l, q);
+        self.develop(&p.film, &p.rtv, 1.0);
+        unsafe { self.ctx.ClearState() };
+    }
+
+    /// The same, but into a picture of its own.
+    pub fn snap(&self, p: &Pane, paint: &Paint, l: &Look) -> Result<ID3D11Texture2D> {
+        let (picture, rtv) = self.texture(p.film.size.0, p.film.size.1, 1)?;
+        unsafe { self.ctx.ClearState() };
+        self.shoot(&p.film, paint, None, l, Quality::FULL);
+        self.develop(&p.film, &rtv, 1.0);
+        unsafe { self.ctx.ClearState() };
+        Ok(picture)
+    }
+
+    pub fn overlay(&self, hwnd: HWND, w: u32, h: u32) -> Result<Overlay> {
+        Ok(Overlay { surface: self.surface(hwnd, w, h)?, film: self.film(w, h)? })
+    }
+
+    /// Bring the film up to date, with as few pixels as this look and quality need.
+    fn shoot(&self, f: &Film, paint: &Paint, old: Option<(&Paint, f32)>, l: &Look, q: Quality) {
+        let px = l.blur * BLUR_PX * f.size.1 as f32 / 1080.0;
+        let old = old.filter(|(_, share)| *share > 0.0);
+        let (step, soft) = match px {
+            _ if q.exact => (0, None),
+            _ if px >= 32.0 => (2, Some(1)),
+            _ if px >= 16.0 => (2, Some(0)),
+            _ if px >= 7.0 => (1, Some(0)),
+            _ => (0, None),
+        };
+        // Thin lines come out at another strength when drawn small, so those styles stay one size larger.
+        let (step, scale) = if paint.fine() { (step.max(1) - 1, 1.0) } else { (step, q.scale) };
+        let level = (f.size.0 >> step, f.size.1 >> step);
+        // Even numbers, so the picture does not shiver sideways while its size changes.
+        let cut = |n: u32| if step > 0 || q.exact { n } else { ((n as f32 * scale / 2.0).ceil() as u32 * 2).clamp(2, n) };
+        let size = (cut(level.0), cut(level.1));
+        let part = if step > 0 { [1.0; 2] } else { [size.0 as f32 / level.0 as f32, size.1 as f32 / level.1 as f32] };
+        let want = Held { paint: *paint, look: Look { alpha: 1.0, ..*l }, step, soft, part, light: q.light, exact: q.exact };
+        if old.is_none() && f.holds.get() == Some(want) {
+            return;
+        }
+        self.scene(&f.steps[step].0, size, paint, old, l);
+        // The smaller copies that the blur reads, each half of the one before. Never `GenerateMips`: AMD's driver
+        // 31.0.21925.1001 crashes in it (atidxx64.dll + 9ddd21) when it starts from a lower level.
+        let last = (blurred(f, &want).lod.ceil() as usize).min(f.steps.len() - 1);
+        for i in step + 1..=last {
+            let size = ((f.size.0 >> i).max(1), (f.size.1 >> i).max(1));
+            self.over(&f.steps[i].0, size, From::sharp(&f.steps[i - 1].1, 0.0, [1.0; 2]), 1.0);
+        }
+        if let Some(i) = soft {
+            let size = ((f.size.0 / 2) >> i, (f.size.1 / 2) >> i);
+            self.over(&f.soft[i], size, blurred(f, &want), 1.0);
+        }
+        f.holds.set(old.is_none().then_some(want));
+        if old.is_some() {
+            // Not to be reused, but `develop` still has to know how to read it.
+            f.holds.set(Some(Held { look: Look { clock: f32::NAN, ..want.look }, ..want }));
+        }
+    }
+
+    /// Put what the film holds on `to`.
+    fn develop(&self, f: &Film, to: &ID3D11RenderTargetView, alpha: f32) {
+        let Some(h) = f.holds.get() else { return };
+        let from = match h.soft {
+            Some(i) => From::sharp(&f.softs, i as f32, [1.0; 2]),
+            None => blurred(f, &h),
+        };
+        self.over(to, f.size, from, alpha);
+    }
+
+    fn over(&self, to: &ID3D11RenderTargetView, size: (u32, u32), from: From, alpha: f32) {
+        let p = Params { blur: from.blur * BLUR_PX * size.1 as f32 / 1080.0, taps: from.taps, lod: from.lod, part: from.part, alpha, ..Params::default() };
+        self.pass(to, size, (&self.vs, &self.ps_overlay), from.tex, p);
+    }
+
+    fn pass(&self, to: &ID3D11RenderTargetView, size: (u32, u32), (vs, ps): (&ID3D11VertexShader, &ID3D11PixelShader), from: Option<&ID3D11ShaderResourceView>, p: Params) {
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let p = Params { res: [w, h], ..p };
+        unsafe {
+            let c = &self.ctx;
+            c.UpdateSubresource(&self.cb, 0, None, &p as *const _ as _, 0, 0);
+            c.PSSetShaderResources(0, Some(&[None]));
+            c.OMSetRenderTargets(Some(&[Some(to.clone())]), None);
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w, Height: h, MaxDepth: 1.0, ..Default::default() }]));
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.VSSetShader(vs, None);
+            c.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            c.PSSetShader(ps, None);
+            c.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            c.PSSetSamplers(0, Some(&[Some(self.smp.clone())]));
+            c.PSSetShaderResources(0, Some(&[from.cloned(), Some(self.cells.clone())]));
+            c.Draw(3, 0);
+        }
+    }
+
+    /// The fluid itself. `old` is a style on its way out and how much of it still shows.
+    fn scene(&self, to: &ID3D11RenderTargetView, size: (u32, u32), paint: &Paint, old: Option<(&Paint, f32)>, l: &Look) {
+        let one = |p: &Paint, alpha: f32| {
+            let params = Params {
+                clock: l.clock,
+                pose: l.pose,
+                energy: l.energy,
+                beat: l.beat,
+                wave: l.wave.into(),
+                colors: p.colors.map(|c| [linear(c[0]), linear(c[1]), linear(c[2]), 1.0]),
+                tone: l.tone,
+                alpha,
+                ..Params::default()
+            };
+            // Meant for a screen of this shape, and as near in size as there is.
+            let shape = |s: (u32, u32)| (s.0 as f32 / s.1 as f32).ln();
+            let fit = |q: &&Pair| (((shape(q.size) - shape(size)).abs() * 25.0).round() as u32, q.size.0.abs_diff(size.0));
+            let all = self.pairs.borrow();
+            match p.pics.and_then(|p| all.iter().filter(|q| q.pics == p).min_by_key(fit)) {
+                Some(pair) => {
+                    unsafe { self.ctx.PSSetShaderResources(2, Some(&pair.rest)) };
+                    self.pass(to, size, (&self.vs, &self.turns[pair.turn as usize]), Some(&pair.a), params);
+                    unsafe { self.ctx.PSSetShaderResources(2, Some(&[None, None, None, None])) };
+                }
+                None => match self.program(p.style) {
+                    Ok(s) => self.pass(to, size, (s.vs.as_ref().unwrap_or(&self.vs), &s.ps), None, params),
+                    Err(e) => log!("cannot load {}: {e}", p.style.name()), // only when the GPU is gone, and `lost` says so
+                },
+            }
+        };
+        one(paint, 1.0);
+        if let Some((p, share)) = old.filter(|(_, share)| *share > 0.0) {
+            unsafe { self.ctx.OMSetBlendState(&self.blend, None, u32::MAX) };
+            one(p, share);
+            unsafe { self.ctx.OMSetBlendState(None, None, u32::MAX) };
+        }
+    }
+
+    /// Never waits for the screen; the caller paces frames.
+    pub fn present(&self, s: &Surface) -> Result<()> {
+        unsafe { s.swap.Present(0, DXGI_PRESENT(0)).ok() }
+    }
+
+    /// `scale` below 1 draws fewer pixels and stretches them. At 1 every pixel is the shader's own.
+    pub fn draw_desktop(&self, s: &Surface, paint: &Paint, old: Option<(&Paint, f32)>, l: &Look, scale: f32) -> Result<()> {
+        let scale = if paint.fine() { 1.0 } else { scale };
+        let cut = |n: u32| ((n as f32 * scale / 2.0).ceil() as u32 * 2).clamp(2, n.max(2));
+        let small = (cut(s.size.0), cut(s.size.1));
+        if small.0 >= s.size.0 || small.1 >= s.size.1 {
+            self.scene(&s.rtv, s.size, paint, old, l);
+            return Ok(());
+        }
+        let mut work = s.work.borrow_mut();
+        if work.is_none() {
+            let (t, rtv) = self.texture(s.size.0, s.size.1, 1)?;
+            let mut v = None;
+            unsafe { self.dev.CreateShaderResourceView(&t, None, Some(&mut v))? };
+            *work = Some((rtv, made(v)?));
+        }
+        if let Some((rtv, view)) = work.as_ref() {
+            self.scene(rtv, small, paint, old, l);
+            let part = [small.0 as f32 / s.size.0 as f32, small.1 as f32 / s.size.1 as f32];
+            self.over(&s.rtv, s.size, From::sharp(view, 0.0, part), 1.0);
+        }
+        Ok(())
+    }
+
+    pub fn draw_overlay(&self, o: &Overlay, paint: &Paint, l: &Look, q: Quality) {
+        self.shoot(&o.film, paint, None, l, q);
+        self.develop(&o.film, &o.surface.rtv, l.alpha);
+    }
+
+    pub fn present_overlay(&self, o: &Overlay) -> Result<()> {
+        self.present(&o.surface)
+    }
+
+    /// Nothing at all. A hidden window keeps its last frame and shows it for a moment when it comes back.
+    pub fn blank_overlay(&self, o: &Overlay) -> Result<()> {
+        unsafe { self.ctx.ClearRenderTargetView(&o.surface.rtv, &[0.0; 4]) };
+        self.present(&o.surface)
+    }
+
+    /// Give the desktop the very pixels the overlay is showing, instead of working them out twice.
+    pub fn copy_overlay(&self, o: &Overlay, s: &Surface) {
+        let Some(h) = o.film.holds.get() else { return };
+        if h.part != [1.0; 2] {
+            return self.over(&s.rtv, s.size, From::sharp(&o.film.scene, 0.0, h.part), 1.0);
+        }
+        unsafe {
+            self.ctx.OMSetRenderTargets(None, None);
+            self.ctx.CopySubresourceRegion(&s.back, 0, 0, 0, 0, &o.film.picture, 0, None);
+        }
+    }
+
+    /// One frame as BGRA pixels, from the same shader that draws the screen.
+    pub fn capture(&self, size: (u32, u32), paint: &Paint, l: &Look) -> Result<Vec<u8>> {
+        let (t, rtv) = self.texture(size.0, size.1, 1)?;
+        self.scene(&rtv, size, paint, None, l);
+        self.read(&t, size)
+    }
+
+    pub fn read(&self, t: &ID3D11Texture2D, size: (u32, u32)) -> Result<Vec<u8>> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut cpu = None;
+        unsafe {
+            self.dev.CreateTexture2D(&desc, None, Some(&mut cpu))?;
+            let cpu = made(cpu)?;
+            self.ctx.CopySubresourceRegion(&cpu, 0, 0, 0, 0, t, 0, None);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&cpu, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let row = size.0 as usize * 4;
+            let mut out = Vec::with_capacity(row * size.1 as usize);
+            for y in 0..size.1 as usize {
+                out.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), row));
+            }
+            self.ctx.Unmap(&cpu, 0);
+            Ok(out)
+        }
+    }
+
+    /// Push dropped resources out and hand back driver scratch memory before a long idle.
+    pub fn trim(&self) {
+        unsafe {
+            self.ctx.ClearState();
+            self.ctx.Flush();
+            if let Ok(d) = self.dev.cast::<IDXGIDevice3>() {
+                d.Trim();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Daytime, Engine, Event};
+    use crate::palette::save_png;
+    use windows::Win32::System::Com::*;
+
+    fn gfx() -> Gfx {
+        make(false)
+    }
+
+    fn make(soft: bool) -> Gfx {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            Gfx::new(windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap(), soft).unwrap()
+        }
+    }
+
+    /// What an overlay would put on the screen.
+    fn through(g: &Gfx, size: (u32, u32), p: &Paint, l: &Look, q: Quality) -> Vec<u8> {
+        let (film, (out, rtv)) = (g.film(size.0, size.1).unwrap(), g.texture(size.0, size.1, 1).unwrap());
+        g.shoot(&film, p, None, l, q);
+        g.develop(&film, &rtv, l.alpha);
+        g.read(&out, size).unwrap()
+    }
+
+    fn worst(a: &[u8], b: &[u8]) -> u8 {
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+    }
+
+    fn own(style: Style) -> Paint {
+        Paint::style(style, None)
+    }
+
+    fn unlocked(from: Daytime, to: Daytime) -> Engine {
+        let mut e = Engine::new(0.0, false, from);
+        e.on(Event::Guarded(true), 0.0);
+        e.on(Event::Lock, 0.0);
+        e.on(Event::Time(to), 0.0);
+        e.on(Event::Unlock, 0.0);
+        e
+    }
+
+    /// All, or `STYLES=glass,dots`.
+    fn styles() -> impl Iterator<Item = Style> {
+        let only = std::env::var("STYLES").unwrap_or_default();
+        Style::ALL.into_iter().filter(move |s| only.is_empty() || only.split(',').any(|n| n == s.name()))
+    }
+
+    fn settled(d: Daytime) -> Engine {
+        Engine::new(0.0, false, d)
+    }
+
+    fn run(e: &mut Engine, from: u32, to: u32) {
+        (from..=to).step_by(10).for_each(|t| e.tick(t as f64));
+    }
+
+    fn difference(a: &[u8], b: &[u8]) -> f64 {
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64
+    }
+
+    #[test]
+    fn the_first_overlay_frame_is_the_lock_image_pixel_for_pixel() {
+        let g = gfx();
+        let size = (640, 360);
+        for s in styles() {
+            let lock = g.capture(size, &own(s), &Look::lock(Daytime::Dusk)).unwrap();
+            assert_eq!(lock, g.capture(size, &own(s), &unlocked(Daytime::Dusk, Daytime::Night).view().desktop).unwrap());
+            // Through the overlay's own shader, once it is sharp and solid.
+            assert_eq!(lock, through(&g, size, &own(s), &Look::lock(Daytime::Dusk), Quality::EXACT), "{s:?}");
+            assert_eq!(lock, through(&g, size, &own(s), &Look::lock(Daytime::Dusk), Quality::FULL), "{s:?}");
+        }
+    }
+
+    /// The filter for light and dark goes by the colours. It has to agree with what one sees.
+    #[test]
+    fn light_looks_are_light() {
+        let g = make(true);
+        let mut bad = vec![];
+        for l in crate::library::looks() {
+            let px = g.capture((160, 90), &l.paint(), &Look::lock(Daytime::Any)).unwrap();
+            let mean = px.chunks(4).map(|p| 0.114 * p[0] as f64 + 0.587 * p[1] as f64 + 0.299 * p[2] as f64).sum::<f64>() / px.len() as f64 * 4.0 / 255.0;
+            if (mean > 0.5) != l.light() && (mean - 0.5).abs() > 0.06 {
+                bad.push(format!("{} {mean:.2}", l.name));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    #[test]
+    fn shaders_not_in_use_are_let_go() {
+        let g = make(true);
+        let held = |g: &Gfx| g.styles.borrow().iter().filter(|p| p.is_some()).count();
+        assert_eq!(held(&g), 0, "none before the first picture");
+        for s in Style::ALL {
+            g.capture((64, 36), &own(s), &Look::lock(Daytime::Any)).unwrap();
+        }
+        assert_eq!(held(&g), 12);
+        g.shed(&[Style::Glass]);
+        assert!(held(&g) == 1 && g.styles.borrow()[Style::Glass as usize].is_some());
+    }
+
+    /// Blurred frames are drawn small. That must not show, neither in itself nor where one size takes over from another.
+    #[test]
+    fn shortcuts_under_the_blur_cannot_be_seen() {
+        let g = gfx();
+        let size = (960, 540); // the blur is half as wide here, so all sizes come up
+        let mut bad = vec![];
+        for s in styles() {
+            let mut e = unlocked(Daytime::Day, Daytime::Day);
+            run(&mut e, 0, 700);
+            let look = |blur: f32| Look { blur, ..e.view().desktop };
+            for light in [false, true] {
+                let q = Quality { light, ..Quality::FULL };
+                let (mut mean, mut top) = (0.0f64, 0);
+                for px in [30.0, 24.0, 17.0, 15.0, 9.0, 7.0, 6.9, 3.5, 2.0, 1.0] {
+                    let l = look(px / 30.0);
+                    let (a, b) = (through(&g, size, &own(s), &l, Quality::EXACT), through(&g, size, &own(s), &l, q));
+                    mean = mean.max(difference(&a, &b));
+                    top = top.max(worst(&a, &b));
+                }
+                // Right at the seams: the step must be no bigger than the blur's own change over that distance, plus rounding.
+                let mut seam = (0.0f64, 0.0);
+                for at in [16.0f32, 7.0, 2.75, 0.12] {
+                    let (above, below) = (look((at + 0.05) / 30.0), look((at - 0.05) / 30.0));
+                    let d = difference(&through(&g, size, &own(s), &above, q), &through(&g, size, &own(s), &below, q));
+                    seam = if d > seam.0 { (d, at) } else { seam };
+                }
+                println!("{:<8} light {light:<5} differs by {mean:.2} on average, {top} at most; seam {:.2} at {} px (of 255)", s.name(), seam.0, seam.1);
+                // Fewer samples leave a few single pixels further off, in the middle of a blurred movement.
+                if !(mean < 1.5 && top <= if light { 28 } else { 16 } && seam.0 < 1.0) {
+                    bad.push((s, light));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// Smaller pictures only while it rushes, the full one at rest, and no step on the way there.
+    #[test]
+    fn a_smaller_picture_comes_back_without_a_step() {
+        let g = gfx();
+        let size = (960, 540);
+        let mut bad = vec![];
+        for s in styles() {
+            let mut e = unlocked(Daytime::Day, Daytime::Day);
+            let mut b = crate::budget::Budget::default();
+            b.gentle = true;
+            let (mut most, mut last_scale) = (0.0f64, 1.0);
+            let (surface, rtv) = g.texture(size.0, size.1, 1).unwrap();
+            let film = g.film(size.0, size.1).unwrap();
+            for t in (900..9000).step_by(200) {
+                run(&mut e, t - 190, t);
+                let l = e.view().desktop;
+                let scale = b.scale(e.rush(), 33.0) as f32;
+                g.shoot(&film, &own(s), None, &l, Quality { scale, light: true, exact: false });
+                g.develop(&film, &rtv, 1.0);
+                let d = difference(&g.capture(size, &own(s), &l).unwrap(), &g.read(&surface, size).unwrap());
+                most = most.max(d);
+                last_scale = if own(s).fine() { 1.0 } else { scale };
+            }
+            println!("{:<8} smaller pictures differ by {most:.2} of 255 at most, last scale {last_scale}", s.name());
+            assert!(last_scale == 1.0);
+            if most >= 1.5 {
+                bad.push(s);
+            }
+            run(&mut e, 9000, 20_000);
+            assert_eq!(g.capture(size, &own(s), &e.still()).unwrap(), through(&g, size, &own(s), &e.view().desktop, Quality { scale: b.scale(e.rush(), 33.0) as f32, light: true, exact: false }), "at rest every pixel is there");
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// Music can keep the clock running for hours, and it starts over at 200 pi.
+    #[test]
+    fn the_clock_starts_over_without_a_jump() {
+        let g = gfx();
+        let size = (640, 360);
+        for s in styles() {
+            let look = |clock| Look { clock, pose: 0.6, energy: 0.3, ..Look::lock(Daytime::Day) };
+            let at = |clock| g.capture(size, &own(s), &look(clock)).unwrap();
+            let d = difference(&at(0.0), &at(200.0 * std::f32::consts::PI));
+            println!("{:<8} differs by {d:.3} on average", s.name());
+            assert!(d < 0.1, "{s:?}");
+        }
+    }
+
+    /// Safe mode: made by the processor, but the same picture.
+    #[test]
+    fn stills_without_the_gpu_look_the_same() {
+        if std::env::var_os("SEGUE_SOFT").is_some() {
+            println!("SKIPPED: comparing the processor with the graphics card needs a graphics card");
+            return;
+        }
+        let (hard, soft) = (gfx(), make(true));
+        let size = (640, 360);
+        let mut bad = vec![];
+        for s in styles() {
+            let l = settled(Daytime::Day).still();
+            let t = std::time::Instant::now();
+            let b = soft.capture(size, &own(s), &l).unwrap();
+            let ms = t.elapsed().as_millis();
+            let a = hard.capture(size, &own(s), &l).unwrap();
+            println!("{:<8} {ms} ms on the processor, differs by {:.3} on average, {} at most", s.name(), difference(&a, &b), worst(&a, &b));
+            if !(difference(&a, &b) < 0.5 && worst(&a, &b) <= 3) {
+                bad.push(s);
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// Looks at real pixels: no frame of an unlock may differ from its neighbour much more than the ones around it.
+    #[test]
+    fn no_visible_jump_from_lock_frame_to_rest() {
+        let g = gfx();
+        let size = (320, 180);
+        let mut bad = vec![];
+        for s in styles() {
+            let mut e = unlocked(Daytime::Night, Daytime::Day);
+            let (mut last, mut d) = (vec![], vec![]);
+            for f in 0..480 {
+                e.tick(f as f64 * 1000.0 / 60.0);
+                let px = g.capture(size, &own(s), &e.view().desktop).unwrap();
+                if f > 0 {
+                    d.push(difference(&last, &px));
+                }
+                last = px;
+            }
+            let top = d.iter().cloned().fold(0.0, f64::max);
+            let jerk = d.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
+            println!("{s:?}: fastest frame {top:.2} of 255, largest change between frames {jerk:.2}");
+            if jerk >= 0.25 * top {
+                println!("{:.2?}", &d[20..110]);
+                bad.push(s);
+            }
+            run(&mut e, 8000, 20_000);
+            assert!(!e.moving(), "{s:?} comes to a full stop");
+            last = g.capture(size, &own(s), &e.view().desktop).unwrap();
+            assert_eq!(last, g.capture(size, &own(s), &e.still()).unwrap(), "{s:?} rests on the still picture");
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// Milliseconds on the GPU for what `f` draws, middle and worst of `n` frames at the pace of a 60 Hz screen.
+    fn timed(g: &Gfx, n: usize, mut f: impl FnMut()) -> (f64, f64) {
+        let mut v = vec![];
+        for _ in 0..n {
+            let t = std::time::Instant::now();
+            g.start();
+            f();
+            g.stop();
+            while g.busy() {
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            }
+            v.extend(g.cost());
+            std::thread::sleep(std::time::Duration::from_micros(16_600).saturating_sub(t.elapsed()));
+        }
+        v.sort_by(f64::total_cmp);
+        (v[v.len() / 2], v[v.len() - 1])
+    }
+
+    /// The first two and a half seconds of an unlock at 1080p and 60 fps, every frame as the app draws it: the average,
+    /// and the highest average over 16 frames, which is what the budget looks at. The GPU slows its clock down between
+    /// lone frames, up to five times, so these follow each other without a pause.
+    #[test]
+    #[ignore = "measures, about 10 s"]
+    fn cost_of_styles() {
+        let g = gfx();
+        let size = (1920, 1080);
+        let (_t, desk) = g.texture(size.0, size.1, 1).unwrap();
+        let film = g.film(size.0, size.1).unwrap();
+        for s in styles() {
+            let mut e = unlocked(Daytime::Day, Daytime::Day);
+            let mut v = vec![];
+            for i in 0..166 {
+                // The first ones only wake the GPU up.
+                e.tick((i as f64 - 16.0).max(0.0) * 1000.0 / 60.0);
+                let view = e.view();
+                film.holds.set(None);
+                g.start();
+                match view.overlay {
+                    Some(l) => {
+                        g.shoot(&film, &own(s), None, &l, Quality::FULL);
+                        g.develop(&film, &desk, l.alpha);
+                    }
+                    None => g.scene(&desk, size, &own(s), None, &view.desktop),
+                }
+                g.stop();
+                while g.busy() {
+                    std::hint::spin_loop();
+                }
+                if i >= 16 {
+                    v.extend(g.cost());
+                }
+            }
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let top = v.windows(16).map(mean).fold(0.0, f64::max);
+            println!("\n{:<9} {:5.2} ms on average, {top:5.2} at most over 16 frames ({} frames)", s.name(), mean(&v), v.len());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    #[ignore = "measures, about 20 s"]
+    fn cost_per_frame() {
+        let g = gfx();
+        let size = (1920, 1080);
+        let (_t, desk) = g.texture(size.0, size.1, 1).unwrap();
+        let film = g.film(size.0, size.1).unwrap();
+        timed(&g, 20, || g.scene(&desk, size, &own(Style::Ink), None, &Look::lock(Daytime::Day))); // wakes the GPU's clocks
+        for s in styles() {
+            let mut e = unlocked(Daytime::Day, Daytime::Day);
+            run(&mut e, 0, 800);
+            let l = e.view().desktop;
+            let p = own(s);
+            let show = |name: &str, (mid, top): (f64, f64)| println!("{:<9}{name:<28}{mid:6.2} ms, worst {top:6.2}", s.name());
+            let gentle = Quality { scale: 0.6, light: true, exact: false };
+            for (name, q) in [("", Quality::FULL), (", gentle", gentle)] {
+                for (what, blur) in [("sharp", 0.0), ("blur 1", 1.0), ("blur 0.4", 0.4), ("blur 0.1", 0.1)] {
+                    let l = Look { blur, ..l };
+                    show(&format!("overlay, {what}{name}"), timed(&g, 10, || {
+                        film.holds.set(None); // as if it moved
+                        g.shoot(&film, &p, None, &l, q);
+                        g.develop(&film, &desk, 1.0);
+                    }));
+                }
+            }
+            show("scene", timed(&g, 10, || g.scene(&desk, size, &p, None, &l)));
+        }
+    }
+
+    /// Two made-up pictures with sky, hills and shapes, in very different light.
+    fn two(size: (u32, u32)) -> (Img, Img, Maps) {
+        let draw = |f: &dyn Fn(f32, f32) -> [f32; 3]| Img {
+            w: size.0,
+            h: size.1,
+            px: (0..size.0 * size.1).flat_map(|i| {
+                let c = f((i % size.0) as f32 / size.0 as f32, (i / size.0) as f32 / size.1 as f32).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                [c[2], c[1], c[0], 255]
+            }).collect(),
+        };
+        let a = draw(&|x, y| if y > 0.55 + 0.1 * (x * 9.0).sin() { [0.1, 0.3 + 0.3 * x, 0.2] } else { [0.6 + 0.3 * y, 0.8, 0.9 - 0.2 * x] });
+        let b = draw(&|x, y| if (x - 0.6).hypot(y - 0.4) < 0.25 { [0.95, 0.5 * y, 0.2] } else { [0.05, 0.04 + 0.1 * y, 0.15] });
+        let m = crate::pair::maps(&a, &b);
+        (a, b, m)
+    }
+
+    fn pictures(t: Turn) -> Paint {
+        let pic = crate::pair::Pic { id: 1, pos: 50 };
+        Paint::pictures(Pics { a: pic, b: pic, turn: Some(t) })
+    }
+
+    /// Every turn, also where the maps advise against it.
+    fn load(g: &Gfx, a: &Img, b: &Img, m: &mut Maps) {
+        for t in Turn::ALL {
+            m.turn = t;
+            g.load(&pictures(t).pics.unwrap(), a, b, m).unwrap();
+        }
+    }
+
+    #[test]
+    fn pictures_start_as_the_first_and_end_as_the_second_to_the_last_bit() {
+        for soft in [false, true] {
+            let g = make(soft);
+            let size = (640, 360);
+            let (a, b, mut m) = two(size);
+            load(&g, &a, &b, &mut m);
+            for t in Turn::ALL {
+                let p = pictures(t);
+                let mut e = unlocked(Daytime::Dusk, Daytime::Night);
+                assert!(a.px == g.capture(size, &p, &Look::lock(Daytime::Dusk)).unwrap(), "{t:?}: the lock picture");
+                assert!(a.px == g.capture(size, &p, &e.view().desktop).unwrap(), "{t:?}: first frame");
+                assert!(a.px == through(&g, size, &p, &Look { blur: 0.0, ..e.view().overlay.unwrap() }, Quality::EXACT), "{t:?}: through the overlay");
+                run(&mut e, 0, 20_000);
+                assert!(!e.moving());
+                assert!(b.px == g.capture(size, &p, &e.view().desktop).unwrap(), "{t:?}: last frame");
+                assert!(b.px == g.capture(size, &p, &e.still()).unwrap(), "{t:?}: still picture");
+            }
+        }
+    }
+
+    /// No frame may differ from its neighbour much more than the ones around it.
+    #[test]
+    fn pictures_change_without_a_jump() {
+        let g = gfx();
+        let size = (320, 180);
+        let (a, b, mut m) = two(size);
+        load(&g, &a, &b, &mut m);
+        for t in Turn::ALL {
+            let mut e = unlocked(Daytime::Any, Daytime::Any);
+            let (mut last, mut d) = (vec![], vec![]);
+            for f in 0..400 {
+                e.tick(f as f64 * 1000.0 / 60.0);
+                let px = g.capture(size, &pictures(t), &e.view().desktop).unwrap();
+                if f > 0 {
+                    d.push(difference(&last, &px));
+                }
+                last = px;
+            }
+            let top = d.iter().cloned().fold(0.0, f64::max);
+            let jerk = d.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
+            println!("{t:?}: fastest frame {top:.2} of 255, largest change between frames {jerk:.2}");
+            assert!(jerk < 0.35 * top, "{t:?}: {:.2?}", &d[20..90]);
+        }
+    }
+
+    #[test]
+    #[ignore = "measures, about 5 s"]
+    fn cost_of_pictures() {
+        let g = gfx();
+        let size = (1920, 1080);
+        let (a, b, mut m) = two(size);
+        load(&g, &a, &b, &mut m);
+        let (_t, desk) = g.texture(size.0, size.1, 1).unwrap();
+        timed(&g, 15, || g.scene(&desk, size, &own(Style::Ink), None, &Look::lock(Daytime::Day)));
+        for t in Turn::ALL {
+            let mut e = unlocked(Daytime::Any, Daytime::Any);
+            let (mut at, mut line) = (0, String::new());
+            for ms in [700, 900, 1100, 1400] {
+                run(&mut e, at, ms);
+                at = ms;
+                let l = e.view().desktop;
+                let (mid, top) = timed(&g, 10, || g.scene(&desk, size, &pictures(t), None, &l));
+                line += &format!("  {mid:5.2} ({top:5.2})");
+            }
+            println!("{:<6} ms at 350, 550, 750, 1050 ms, worst in brackets:{line}", t.name());
+        }
+    }
+
+    /// Film strips of the user's pictures. `PAIRS=a|b;a|b`, `TURNS=melt,silk`; raw frames go to `STRIPS`.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn strips() {
+        let g = gfx();
+        let size = (1280, 720);
+        let out = std::path::PathBuf::from(std::env::var("STRIPS").unwrap());
+        let turns = std::env::var("TURNS").unwrap_or_default();
+        let (_keep, rtv) = g.texture(size.0, size.1, 1).unwrap();
+        for (n, pair) in std::env::var("PAIRS").unwrap().split(';').enumerate() {
+            let (a, b) = pair.split_once('|').unwrap();
+            let read = |p: &str| crate::pair::load(std::path::Path::new(p), size, (0.5, 0.5)).unwrap();
+            let t = std::time::Instant::now();
+            let (a, b) = (read(a), read(b));
+            let read = t.elapsed().as_millis();
+            let mut m = crate::pair::maps(&a, &b);
+            println!("pair {n}: read in {read} ms, worked out in {} ms, alike {:.2}, suggests {}", t.elapsed().as_millis() - read, m.alike, m.turn.name());
+            let best = m.turn;
+            g.keep(&[]);
+            load(&g, &a, &b, &mut m);
+            m.turn = best;
+            for turn in Turn::ALL.into_iter().filter(|t| if turns.is_empty() { *t != Turn::Match || m.turn == Turn::Match } else if turns == "auto" { *t == m.turn } else { turns.split(',').any(|n| n == t.name()) }) {
+                let mut e = unlocked(Daytime::Any, Daytime::Any);
+                let film = g.film(size.0, size.1).unwrap();
+                let (mut raw, mut at) = (vec![], 0);
+                let paint = pictures(turn);
+                for ms in [340, 550, 700, 850, 1000, 1150, 1300, 1450, 1650, 1900, 2300, 5500] {
+                    run(&mut e, at, ms);
+                    at = ms;
+                    let v = e.view();
+                    let l = Look { alpha: 1.0, ..v.overlay.unwrap_or(v.desktop) };
+                    g.shoot(&film, &paint, None, &l, Quality::FULL);
+                    g.develop(&film, &rtv, 1.0);
+                    raw.extend(g.read(&_keep, size).unwrap());
+                }
+                std::fs::write(out.join(format!("{n}-{}.raw", turn.name())), raw).unwrap();
+            }
+        }
+    }
+
+    /// For designing: `DRAFT=aurora,paper` compiles the shaders and reads the looks as they are on disk now, without a
+    /// build, and draws on the processor. `SIZE=w`, `LOOKS=n|all`, `MS=0,700,8000`. One PNG per frame in `OUT`.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn draft() {
+        use windows::Win32::Graphics::Direct3D::Fxc::*;
+        let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
+        let g = make(env("GPU", "").is_empty());
+        let w: u32 = env("SIZE", "960").parse().unwrap();
+        let size = (w, w * 9 / 16);
+        let out = std::path::PathBuf::from(env("OUT", "out/draft"));
+        std::fs::create_dir_all(&out).unwrap();
+        let text = std::fs::read_to_string("src/looks.txt").unwrap();
+        for s in Style::ALL.into_iter().filter(|s| env("DRAFT", "").split(',').any(|n| n == s.name() || n == "all")) {
+            if s as usize > 2 {
+                let src = std::fs::read_to_string("src/scene.hlsl").unwrap() + &std::fs::read_to_string(format!("src/styles/{}.hlsl", s.name())).unwrap();
+                let (mut blob, mut err, mut ps) = (None, None, None);
+                unsafe {
+                    let bytes = |b: &ID3DBlob| std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
+                    if D3DCompile(src.as_ptr() as _, src.len(), None, None, None, s!("ps_style"), s!("ps_5_0"), D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mut blob, Some(&mut err)).is_err() {
+                        println!("{}: {}", s.name(), String::from_utf8_lossy(bytes(&err.unwrap())));
+                        continue;
+                    }
+                    g.dev.CreatePixelShader(bytes(&blob.unwrap()), None, Some(&mut ps)).unwrap();
+                }
+                g.styles.borrow_mut()[s as usize] = Some(Program { ps: ps.unwrap(), vs: None });
+            }
+            let looks: Vec<_> = crate::library::parse(&text).filter(|l| l.style == s).collect();
+            let which = env("LOOKS", "0");
+            for (i, l) in looks.iter().enumerate().filter(|(i, _)| which == "all" || which.split(',').any(|n| n.parse() == Ok(*i))) {
+                let mut e = unlocked(Daytime::Any, Daytime::Any);
+                let mut at = 0;
+                for ms in env("MS", "0,650,800,950,1200,9000").split(',').map(|m| m.parse::<u32>().unwrap()) {
+                    run(&mut e, at, ms);
+                    at = ms;
+                    let px = g.capture(size, &Paint::style(s, Some(l.colors)), &e.view().desktop).unwrap();
+                    save_png(&out.join(format!("{}-{i:02}-{ms:05}.png", s.name())), size.0, size.1, &px).unwrap();
+                }
+            }
+        }
+    }
+
+    /// Unlocks as they look on the screen, blur included: raw 960 x 540 BGRA frames at 60 fps in out\\samples\\unlock.raw.
+    /// 25 frames of lock screen first, 210 per look. All styles, or `FILM=Harbour,Neon tide`. See tools\\readme_pictures.py.
+    #[test]
+    #[ignore = "writes a film"]
+    fn film() {
+        use std::io::Write;
+        let g = gfx();
+        std::fs::create_dir_all("out/samples").unwrap();
+        let mut f = std::io::BufWriter::new(std::fs::File::create("out/samples/unlock.raw").unwrap());
+        let only = std::env::var("FILM").unwrap_or_default();
+        let paints: Vec<Paint> = if only.is_empty() {
+            styles().map(own).collect()
+        } else {
+            only.split(',').map(|n| crate::library::looks().find(|l| l.name == n).unwrap_or_else(|| panic!("no look called {n}")).paint()).collect()
+        };
+        for p in paints {
+            let mut e = unlocked(Daytime::Day, Daytime::Day);
+            for i in 0..210 {
+                e.tick((i as f64 - 25.0).max(0.0) * 1000.0 / 60.0);
+                let v = e.view();
+                let l = if i < 25 { Look::lock(Daytime::Day) } else { Look { alpha: 1.0, ..v.overlay.unwrap_or(v.desktop) } };
+                f.write_all(&through(&g, (960, 540), &p, &l, Quality::FULL)).unwrap();
+            }
+        }
+    }
+
+    /// `cargo test --profile quick samples -- --ignored`: stills into out\\samples.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn samples() {
+        let g = gfx();
+        let dir = std::path::Path::new("out/samples");
+        std::fs::create_dir_all(dir).unwrap();
+        let save = |name: String, p: &Paint, l: &Look| save_png(&dir.join(name + ".png"), 1920, 1080, &g.capture((1920, 1080), p, l).unwrap()).unwrap();
+        for s in styles() {
+            let n = s.name();
+            let mut e = unlocked(Daytime::Day, Daytime::Day);
+            let mut at = 0;
+            for (i, ms) in [0, 600, 850, 1200, 1700, 8000].into_iter().enumerate() {
+                run(&mut e, at, ms);
+                at = ms;
+                save(format!("{n}-{i}"), &own(s), &e.view().desktop);
+            }
+            for (i, d) in [Daytime::Dawn, Daytime::Day, Daytime::Dusk, Daytime::Night].into_iter().enumerate() {
+                save(format!("{n}-time-{i}"), &own(s), &settled(d).view().desktop);
+            }
+            for (i, ev) in [Event::Charger(true), Event::Charger(false), Event::LowBattery(true), Event::Music { on: true, flow: true }].into_iter().enumerate() {
+                let mut e = settled(Daytime::Day);
+                e.on(ev, 0.0);
+                e.on(Event::Loudness(0.9), 0.0);
+                run(&mut e, 0, [700, 900, 9000, 3000][i]);
+                save(format!("{n}-event-{i}"), &own(s), &e.view().desktop);
+            }
+        }
+        if let Ok(photo) = std::env::var("PHOTO") {
+            let c = crate::palette::from_photo(std::path::Path::new(&photo)).unwrap();
+            println!("{c:?}");
+            Style::ALL.iter().enumerate().for_each(|(i, s)| save(format!("photo-{i}"), &Paint::style(*s, Some(c)), &settled(Daytime::Day).view().desktop));
+        }
+    }
+}
