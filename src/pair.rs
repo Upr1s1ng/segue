@@ -522,7 +522,7 @@ pub fn maps(a: &Img, b: &Img) -> Maps {
     let (na, nb) = (nearness(&la, &ea), nearness(&lb, &eb));
     let first = na.with(&ra, |n, l| 0.8 * n + 0.2 * (1.0 - l)).blur(1).even();
     let (shift, alike) = follow(a, b, w, h);
-    let alike = alike.max(0.0).min(1.0); // unlike `clamp`, this turns what is not a number into 0
+    let alike = if alike.is_finite() { alike.clamp(0.0, 1.0) } else { 0.0 };
     let mut m = Maps { w: w as u32, h: h as u32, arrive: pack([&ink, &melt, &silk, &na.blur(w / 24)]), relief: pack([&ra, &rb, &first, &nb.blur(w / 24)]), shift, alike, turn: Turn::Melt, plain: Turn::Melt, scene: None };
     (m.turn, m.plain) = suggest(alike, &pa, &pb, &ea);
     m

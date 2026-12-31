@@ -1223,6 +1223,30 @@ fn pictures() {
     assert_eq!(wallpaper(), own);
 }
 
+/// The helper that gets pictures ready asks the model in one more process. Also with a model that is missing or broken.
+/// Nothing is shown and no GPU is used. About 10 s.
+#[test]
+#[ignore = "runs Segue's helper processes"]
+fn model() {
+    let at = log_dir().join("model");
+    let exe = at.join("segue.exe");
+    for (what, says) in [("good", "pictures: the model took"), ("missing", "there is no model"), ("broken", "going without the model: it ended with")] {
+        fresh("");
+        put();
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::copy(std::env::var("SEGUE_EXE").unwrap_or(env!("CARGO_BIN_EXE_segue").into()), &exe).unwrap();
+        match what {
+            "good" => drop(std::fs::copy(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/model/u2netp.onnx"), at.join("u2netp.onnx")).unwrap()),
+            "broken" => std::fs::write(at.join("u2netp.onnx"), b"this is no model").unwrap(),
+            _ => {}
+        }
+        let t = Instant::now();
+        let r = Command::new(&exe).arg("--pictures").arg(pair(1, 2, "travel")).arg("640x480").env("SEGUE_LOG_DIR", log_dir()).status().unwrap();
+        println!("{what}: {} ms\n{}", t.elapsed().as_millis(), log());
+        assert!(r.success() && log().contains(says) && log().contains("pictures: ready for 640x480"));
+    }
+}
+
 /// One unlock with every style that came with the library, on made-up monitors. About 45 s.
 #[test]
 #[ignore = "starts Segue on made-up monitors"]

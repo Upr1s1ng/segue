@@ -15,7 +15,7 @@ const MOST_PIXELS: u64 = 210_000_000;
 /// How far a picture may stick out over the screens on its long side, in screens.
 const LONGEST: u32 = 3;
 /// Goes up when anything in the file changes, and `name` with it.
-const MAGIC: &[u8; 8] = b"SeguePr2";
+const MAGIC: &[u8; 8] = b"SeguePr3";
 
 pub fn dir() -> PathBuf {
     log::dir().join("pictures")
@@ -93,11 +93,11 @@ pub struct Ready {
     pub maps: Maps,
 }
 
-/// The turn is not in the name: it changes nothing in here. Files of Segue 0.1.2 and before have no `2`, so they are
-/// never taken for ready, and `tidy` removes them.
+/// The turn is not in the name: it changes nothing in here. Files of Segue 0.1.2 and before have no number, those of
+/// 0.1.3 a `2`. They are never taken for ready, and `tidy` removes them.
 fn name(p: &Pics) -> String {
     let marks: Vec<String> = p.marks.iter().flatten().map(|m| m.map(|v| v.to_string()).join("_")).collect();
-    format!("ready-2-{}-{}-{}-", marks.join("+"), p.a.text(), p.b.text())
+    format!("ready-3-{}-{}-{}-", marks.join("+"), p.a.text(), p.b.text())
 }
 
 /// The user's marks as x and y in A and in B, 0..1 of what a screen of this size shows. Those outside it are left out.

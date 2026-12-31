@@ -1,6 +1,6 @@
 # How Segue works
 
-Rust, Direct3D 11 and DirectComposition, in one program of about 1.5 MB with no libraries beyond Windows itself.
+Rust, Direct3D 11 and DirectComposition, in one program of about 2 MB with no libraries beyond Windows itself. A model of 4.6 MB lies beside it; without that file everything still works, only things in photos are found less well.
 
 ## The idea
 
@@ -21,6 +21,7 @@ A frame depends only on a `Look` (clock, pose, energy, and so on) and a `Paint` 
 | `--watchdog` | removes a stuck animation, restarts Segue after a crash |
 | `--settings` | the Settings window. A process of its own, so closing it frees its memory |
 | `--look`, `--pictures` | short helpers: read Windows' event log, prepare a picture pair |
+| `--cut` | runs the model for `--pictures` or Settings. It takes half a gigabyte for about a second, so it gets a process of its own |
 | `--stop`, `--give-back` | used by the installer: quit, and put your own pictures back |
 
 `--preview`, `--pause` and `--quit` talk to the running copy.
@@ -38,6 +39,7 @@ A frame depends only on a `Look` (clock, pose, energy, and so on) and a `Paint` 
 | `src/looks.txt`, `src/library.rs`, `src/shelf.rs` | the built-in looks and their page |
 | `src/update.rs`, `src/about.rs` | looking for and installing updates, and the page for that and for uninstalling |
 | `src/pair.rs`, `src/album.rs`, `src/studio.rs` | your own pictures: reading, comparing, keeping |
+| `src/travel.rs`, `src/travel.hlsl`, `src/discs.rs`, `src/things.rs`, `src/model.rs` | Travel: finding the things in both pictures (with the model in `assets/model`), what went where, and the path |
 | `src/lockscreen.rs`, `src/wallpaper.rs` | the lock picture and the still wallpaper, and the way back for both |
 | `src/safety.rs`, `src/faults.rs`, `src/watchdog.rs` | graphics failures, safe mode, the second process |
 | `src/panel.rs`, `src/controls.rs`, `src/canvas.rs`, `src/uia.rs` | the Settings window, its layout, drawing and screen reader support |

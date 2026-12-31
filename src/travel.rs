@@ -265,17 +265,27 @@ struct Find {
 /// Fewer pixels than this share of the picture are no thing.
 const SMALLEST: f32 = 0.003;
 
-/// Things that stand out before a calmer background.
-fn ordinary(g: &Grid, high: f32, round: &[Disc]) -> Vec<Find> {
+/// Things that stand out before a calmer background. `mask`: where the model sees them.
+fn ordinary(g: &Grid, high: f32, round: &[Disc], mask: Option<&Map>) -> Vec<Find> {
     let k = g.h as f32 / high;
-    let mut hint = things::standing_out(g);
+    let mut hint = mask.map_or_else(|| things::standing_out(g), |m| seen(g, m));
     let on = |n: usize, by: f32| { let (x, y) = ((n % g.w) as f32 + 0.5, (n / g.w) as f32 + 0.5); round.iter().any(|d| (x / k - d.x).hypot(y / k - d.y) < d.r * 1.12 + by) };
     let busy = (0..g.w * g.h).filter(|n| on(*n, 0.0)).count();
     if busy * 3 > g.w * g.h {
         return vec![]; // a planet fills the picture, and anything else is a mark on it
     }
     (0..g.w * g.h).filter(|n| on(*n, 2.0)).for_each(|n| hint.v[n] = 0.0);
-    from_mask(g, &things::cut_out(g, &hint))
+    from_mask(g, &if mask.is_some() { hint } else { things::cut_out(g, &hint) })
+}
+
+/// What the model sees, on our grid: 1 = a thing, 0 = not.
+fn seen(g: &Grid, m: &Map) -> Map {
+    let (kx, ky) = (m.w as f32 / g.w as f32, m.h as f32 / g.h as f32);
+    Map::new(g.w, g.h, |x, y| {
+        // Where the frame cuts a thing off the model is less sure of it.
+        let rim = (x.min(g.w - 1 - x).min(y).min(g.h - 1 - y) as f32 / g.h as f32 / 0.12).min(1.0);
+        (m.smooth((x as f32 + 0.5) * kx - 0.5, (y as f32 + 0.5) * ky - 0.5) > 0.25 + 0.25 * rim) as i32 as f32
+    })
 }
 
 /// The things in a mask, the largest first. Each has to be cut out well, or none counts.
@@ -482,7 +492,7 @@ fn hangs_free(g: &Grid, k: f32, d: &Disc, front: &[Disc]) -> bool {
 }
 
 /// Take a picture apart. `marks`: spots (x, y in 0..1) that the user says are on a thing. Also which thing each of them is on.
-fn side(i: &Img, marks: &[[f32; 2]]) -> (Side, Vec<usize>) {
+fn side(i: &Img, marks: &[[f32; 2]], mask: Option<&Map>) -> (Side, Vec<usize>) {
     let (w, h) = (i.w as usize, i.h as usize);
     let hh = h as f32;
     let gw = 480.min(w);
@@ -504,7 +514,7 @@ fn side(i: &Img, marks: &[[f32; 2]]) -> (Side, Vec<usize>) {
         }
     }
     let round = free;
-    let mut finds = ordinary(&g, i.h as f32, &round);
+    let mut finds = ordinary(&g, i.h as f32, &round, mask);
     let mut on: Vec<usize> = vec![];
     let mut round = round;
     for (k, m) in marks.iter().enumerate() {
@@ -788,6 +798,45 @@ fn fits(a: &View, n: usize, b: &View, k: usize, m: &Move) -> f32 {
     0.50 * both / any.max(1e-6) + 0.25 * (1.0 - off / on / 0.30).max(0.0) + 0.25 * marks
 }
 
+/// Whether the small marks on two things are in the same places, -1..1: folds, stripes, windows. Two men in dark coats
+/// have the same outline and the same colours, but not these. None = too little of it seen in both to tell.
+fn marks(a: &View, n: usize, b: &View, k: usize, m: &Move) -> Option<f32> {
+    let t = &a.side.things[n];
+    const N: i32 = 44;
+    let look = |dx: f32, dy: f32| -> Option<f32> {
+        let step = t.r * 3.6 / N as f32;
+        let all: Vec<Option<([f32; 3], [f32; 3])>> = (0..N * N).map(|i| {
+            let p = [t.x + step * ((i % N) as f32 - (N - 1) as f32 / 2.0), t.y + step * ((i / N) as f32 - (N - 1) as f32 / 2.0)];
+            let (Some((ca, la)), Some((cb, lb))) = (a.at(n, p), b.at(k, apply(m, [p[0] + dx * step, p[1] + dy * step]))) else { return None };
+            // The outline says nothing here: any two things differ from what is behind them.
+            (ca > 0.9 && cb > 0.9).then_some((*la, *lb))
+        }).collect();
+        let (mut ab, mut aa, mut bb, mut on) = (0.0f32, 0.0f32, 0.0f32, 0);
+        for i in 0..N * N {
+            let Some(p) = all[i as usize] else { continue };
+            let (mut s, mut c) = ([[0.0f32; 3]; 2], 0.0f32);
+            for (x, y) in (-2..=2).flat_map(|y| (-2..=2).map(move |x| (i % N + x, i / N + y))) {
+                if let Some(q) = (x >= 0 && y >= 0 && x < N && y < N).then(|| all[(y * N + x) as usize]).flatten() {
+                    (0..3).for_each(|j| { s[0][j] += q.0[j]; s[1][j] += q.1[j] });
+                    c += 1.0;
+                }
+            }
+            if c < 9.0 {
+                continue;
+            }
+            on += 1;
+            for (j, w) in [1.0, 2.0, 2.0].iter().enumerate() {
+                let (u, v) = (w * (p.0[j] - s[0][j] / c), w * (p.1[j] - s[1][j] / c));
+                (ab, aa, bb) = (ab + u * v, aa + u * u, bb + v * v);
+            }
+        }
+        // Next to nothing on one of them, such as a silhouette: what is left is noise.
+        (on >= 40 && aa.min(bb) > on as f32 * 1e-5).then(|| ab / (aa * bb).sqrt())
+    };
+    // The place is known to a pixel or two only.
+    (-2..=2).flat_map(|y| (-2..=2).map(move |x| (x as f32 * 0.5, y as f32 * 0.5))).filter_map(|(x, y)| look(x, y)).max_by(f32::total_cmp)
+}
+
 /// Colours of two things, wherever on them they are, 0..1.
 fn colours(a: &View, n: usize, b: &View, k: usize) -> f32 {
     let count = |v: &View, n: usize| {
@@ -936,6 +985,8 @@ fn balls(a: &View, b: &View) -> (Vec<(usize, usize, Match)>, f32) {
 
 /// Two things count as the same from here on.
 const SAME: f32 = 0.62;
+/// The most for two things without any marks to compare: enough if the user chose Travel, not enough for Auto.
+const UNPROVEN: f32 = 0.65;
 /// Below this not even the user's own choice of Travel moves things by a pairing of ours.
 pub const USABLE: f32 = 0.6;
 
@@ -950,7 +1001,13 @@ fn pair_up(a: &View, b: &View, fixed: &[(usize, usize)]) -> Vec<(usize, usize, M
             // Two discs are left to `balls`. A disc and something else may still be one thing, such as a ball that was
             // too small in one picture to be measured as a disc. Its outline tells.
             if a.side.things[n].round * b.side.things[k].round == 0.0 {
-                s.spawn(move || *t = Some(compare(a, n, b, k)));
+                s.spawn(move || {
+                    let m = compare(a, n, b, k);
+                    let at = place([a.side.things[n].x, a.side.things[n].y], m.to, m.grow, m.turn);
+                    // The same thing: 0.82 and more. Two men, bears, cars or birds: 0.42 at most.
+                    let most = if m.score > SAME { marks(a, n, b, k, &at).map_or(UNPROVEN, |v| v + 0.1) } else { 1.0 };
+                    *t = Some(Match { score: m.score.min(most), ..m });
+                });
             }
         }
     });
@@ -996,10 +1053,13 @@ fn pair_up(a: &View, b: &View, fixed: &[(usize, usize)]) -> Vec<(usize, usize, M
 /// Take both apart and find out what went where.
 /// `marks`: x, y in A and x, y in B, all 0..1, of things the user says are the same.
 pub fn scene(pa: &Img, pb: &Img, marks: &[[f32; 4]]) -> Scene {
+    let masks = crate::model::masks(&[pa, pb]);
+    let mask = |n: usize| masks.as_ref().and_then(|m| m.get(n));
     let (a, b) = std::thread::scope(|s| {
         let spots = |c: usize| marks.iter().map(|m| [m[c], m[c + 1]]).collect::<Vec<_>>();
-        let one = s.spawn(move || side(pa, &spots(0)));
-        let two = side(pb, &spots(2));
+        let (ma, mb) = (mask(0), mask(1));
+        let one = s.spawn(move || side(pa, &spots(0), ma));
+        let two = side(pb, &spots(2), mb);
         (one.join().unwrap_or_else(|_| two.clone()), two)
     });
     let ((mut a, on_a), (mut b, on_b)) = (a, b);

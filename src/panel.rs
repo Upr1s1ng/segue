@@ -2433,10 +2433,10 @@ impl Panel {
         c.frame(v, 8.0, 1.0, t.line);
         c.text("Which thing goes where", R::new(v.x + 14.0, v.y + 14.0, 500.0, 20.0), Font::Strong, Align::Left, false, t.text)?;
         c.text(TIE_HELP, R::new(v.x + 14.0, v.y + 36.0, 540.0, 18.0), Font::Small, Align::Left, false, t.soft)?;
-        for i in 0..2 {
+        for (i, pic) in two.iter().enumerate() {
             let r = controls::ground(i);
             // The small one is there already.
-            let whole = [self.stage.big(), self.stage.tile()].into_iter().find_map(|s| self.stage.whole(two[i].id, s));
+            let whole = [self.stage.big(), self.stage.tile()].into_iter().find_map(|s| self.stage.whole(pic.id, s));
             match whole.zip(self.behind(i)) {
                 Some((b, all)) => c.part(b, all, r, 4.0)?,
                 None => c.fill(r, 4.0, t.ctl[0]),
@@ -2445,10 +2445,10 @@ impl Panel {
             c.text(controls::SLOTS[i], R::new(r.x, r.bottom() + 6.0, r.w, 18.0), Font::Small, Align::Middle, false, t.text)?;
         }
         if let Some(s) = self.scene() {
-            for i in 0..2 {
+            for (i, found) in s.found.iter().enumerate() {
                 let r = controls::ground(i);
                 c.clip(Some(r));
-                s.found[i].iter().filter(|t| t.round > 0.0).for_each(|t| c.ring(r.x + t.x * r.h, r.y + t.y * r.h, t.r * r.h, 1.5, color(0xFFFFFF, 0.6)));
+                found.iter().filter(|t| t.round > 0.0).for_each(|t| c.ring(r.x + t.x * r.h, r.y + t.y * r.h, t.r * r.h, 1.5, color(0xFFFFFF, 0.6)));
                 c.clip(None);
             }
         }

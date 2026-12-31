@@ -14,6 +14,7 @@ mod layout;
 mod library;
 mod lockscreen;
 mod log;
+mod model;
 mod music;
 mod pair;
 mod palette;
@@ -73,6 +74,7 @@ fn main() {
         Some("--settings") => panel::run(args.get(1).is_some_and(|a| a == "about")),
         Some("--look") => safety::look(),
         Some("--update-look") => update::look(),
+        Some("--cut") => model::work(),
         Some("--pictures") => album::work(&args[1..]),
         Some("--stop") => setup::stop(),
         Some("--give-back") => match setup::give_back() {

@@ -103,6 +103,7 @@ $setup = "`"$tmp\setup.exe`" /S"
 $tray = '*[[]]*'; $about = '*[[]--settings about]*'
 
 Check 'installs' (([Hidden]::Run($setup, $tmp, 20000)) -eq 0 -and (Test-Path "$dir\segue.exe") -and (Test-Path $arp))
+Check 'with the model and its license' (((Get-FileHash "$dir\u2netp.onnx").Hash -eq (Get-FileHash "$root\assets\model\u2netp.onnx").Hash) -and (Test-Path "$dir\u2netp-license.txt"))
 Start-Sleep -Milliseconds 300
 Check "an ordinary silent install starts nothing: $(Calls)" ((Calls) -eq '[--stop]')
 

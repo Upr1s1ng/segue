@@ -35,6 +35,10 @@ The log holds times, screen sizes, why an unlock did or did not play, and errors
 - **Windows' own event log**: only graphics driver failures and sudden restarts.
 - **Keyboard and mouse, only while an animation is on the screen**: any input ends it. Which key it was is not looked at or kept.
 
+## Your own pictures
+
+A small AI model finds the things in them, so that Travel can move them. It comes with the installer, runs on your PC through the machine learning built into Windows, and only while a pair is being prepared. Nothing is sent anywhere.
+
 ## Issues on GitHub
 
 Whatever you post there is public, pictures included. Post only pictures you may share.

@@ -102,6 +102,12 @@ Section "Segue" Main
     Sleep 250
   ${Loop}
 
+  ; What finds the things in the user's own pictures. Segue also works without it, so it is no reason to give up.
+  SetOverwrite try
+  File "..\assets\model\u2netp.onnx"
+  File "..\assets\model\u2netp-license.txt"
+  SetOverwrite on
+
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\segue.exe" "--settings"
   WriteRegStr HKCU "${UNINST}" DisplayName "Segue"
@@ -198,6 +204,7 @@ Section "Uninstall"
   StrCpy $1 0
   ${Do}
     ClearErrors
+    Delete "$INSTDIR\u2netp.onnx"
     Delete "$INSTDIR\segue.exe"
     ${IfNot} ${Errors}
     ${OrIf} $1 > 20
@@ -206,6 +213,7 @@ Section "Uninstall"
     IntOp $1 $1 + 1
     Sleep 250
   ${Loop}
+  Delete "$INSTDIR\u2netp-license.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${APP}.lnk"

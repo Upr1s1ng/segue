@@ -2,6 +2,14 @@
 
 Newest first.
 
+## 0.1.4
+
+- Travel finds things in ordinary photos much better: cars, animals and people come out whole, also where the edge of the picture cuts them off. A small AI model does that on your PC, only while your pictures are being prepared. Nothing is uploaded
+- Travel no longer takes two different people, animals or cars for the same one
+- Fixed: a gap could open in a thing that reaches the edge of the picture
+- The download grows from under 1 MB to about 5 MB, because it brings the model
+- Your pictures are prepared again once after this update
+
 ## 0.1.3
 
 - New transition for your own two pictures: Travel. Things both pictures show, such as the Moon or a person, move from their old place to the new one, as if a camera moved. Auto picks it when the things were clearly found in both pictures

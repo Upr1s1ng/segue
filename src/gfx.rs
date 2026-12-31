@@ -1431,6 +1431,58 @@ mod tests {
         }
     }
 
+    /// A post in a coat of stripes and spots that stands on the lower edge, before the sky. `coat`: which one.
+    fn post(size: (u32, u32), [mid, top, wide]: [f32; 3], coat: f32, light: f32) -> Img {
+        let px = (0..size.0 * size.1).flat_map(|i| {
+            let (x, y) = (((i % size.0) as f32 + 0.5) / size.1 as f32, ((i / size.0) as f32 + 0.5) / size.1 as f32);
+            let (u, v) = ((x - mid) / wide, (y - top) / wide);
+            // Round at the top, straight below.
+            let deep = if v < 1.0 { 1.0 - u.hypot(v - 1.0) } else { 1.0 - u.abs() };
+            let on = (deep * wide * size.1 as f32 / 2.0 + 0.5).clamp(0.0, 1.0);
+            let mark = (v * (4.0 + coat) + coat * 2.0 + (u * 3.0 * coat).sin()).sin() * (u * (7.0 - coat) + coat).cos();
+            let red = [0.62, 0.22, 0.16].map(|c| c * (1.0 + 0.45 * mark));
+            let sky = [0.55 + 0.1 * y, 0.72, 0.92 - 0.1 * y].map(|c| c * light);
+            let c: [f32; 3] = std::array::from_fn(|k| sky[k] + (red[k] - sky[k]) * on);
+            [c[2], c[1], c[0], 1.0].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+        }).collect();
+        Img { w: size.0, h: size.1, px }
+    }
+
+    /// The same outline and the same colours are not enough: two people in dark coats are still two.
+    #[test]
+    fn two_of_a_kind_are_not_taken_for_one() {
+        let size = (960, 540);
+        let lock = post(size, [0.6, 0.35, 0.14], 1.0, 1.0);
+        for (coat, same) in [(1.0, true), (3.0, false), (4.5, false)] {
+            let s = travel::scene(&lock, &post(size, [1.1, 0.2, 0.2], coat, 0.92), &[]);
+            assert_eq!(s.found.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1], "each has one thing");
+            assert_eq!((s.ties.len() == 1, s.trust >= travel::TRUSTED), (same, same), "coat {coat}: trust {:.2}", s.trust);
+        }
+    }
+
+    /// Neither picture shows more of the post than its frame does. Where one ends the other has to take over.
+    #[test]
+    fn what_the_frame_cuts_off_has_no_gaps() {
+        let size = (960, 540);
+        let (small, large) = (post(size, [0.6, 0.35, 0.14], 1.0, 1.0), post(size, [1.1, 0.2, 0.2], 1.0, 0.92));
+        for (a, b) in [(&small, &large), (&large, &small)] {
+            let m = crate::pair::maps(a, b).with(travel::scene(a, b, &[]));
+            let k = m.scene.as_ref().unwrap().path.cast[0];
+            assert!(k.a == 0 && k.b == 0);
+            let g = gfx();
+            g.load(&pictures(Turn::Travel).pics.unwrap(), a, b, &m).unwrap();
+            for (i, px) in frames(&g, size, if std::env::var_os("SEGUE_SOFT").is_some() { 10 } else { 40 }).iter().enumerate() {
+                // From the middle of the picture down to its edge there is one stretch of post in every line, about as wide.
+                let wide = |y: u32| px[(y * size.0 * 4) as usize..][..size.0 as usize * 4].chunks(4).filter(|p| p[2] as i32 > p[0] as i32 + 25).count();
+                let first = wide(size.1 * 6 / 10);
+                assert!(first > 100, "frame {i}: {first}");
+                for y in size.1 * 6 / 10..size.1 {
+                    assert!(wide(y).abs_diff(first) < 14, "frame {i}, line {y}: {} wide instead of {first}", wide(y));
+                }
+            }
+        }
+    }
+
     /// Travel on pairs of pictures, one sheet each: `PAIRS=a|b;a|b`, `NAMES=x;y`, `SHEETS=dir`, `COLS=n`, `AT=ms,ms`.
     #[test]
     #[ignore = "writes pictures"]

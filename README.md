@@ -4,7 +4,7 @@ Segue is a small Windows 11 app that turns your lock screen into your desktop: u
 
 ![The lock screen picture blurs, surges into motion and settles as the desktop wallpaper](docs/unlock.gif)
 
-**[Try it in your browser](https://segueapp.pages.dev)** or **[download it for Windows 11](https://github.com/Upr1s1ng/segue/releases/latest)** (64-bit, under 1 MB, no admin rights needed). Windows will warn you about an unknown publisher; [here is why and what to do](#windows-says-unknown-publisher).
+**[Try it in your browser](https://segueapp.pages.dev)** or **[download it for Windows 11](https://github.com/Upr1s1ng/segue/releases/latest)** (64-bit, about 5 MB, no admin rights needed). Windows will warn you about an unknown publisher; [here is why and what to do](#windows-says-unknown-publisher).
 
 ## What it does
 
@@ -23,7 +23,7 @@ Segue is a small Windows 11 app that turns your lock screen into your desktop: u
 3. Drag inside a slot to choose which part shows.
 4. Leave the transition on **Auto** or pick one: Melt, Ink, Silk, Ripple, Depth, Match or Travel. Match suits two pictures of the same scene, such as day and night. Travel moves the things both pictures show, such as the Moon, to their new places; **Link things** shows what was found and lets you correct it.
 
-Segue keeps its own copies, so you can move or delete the originals. JPG, PNG, BMP, GIF and TIFF always work; WebP, HEIC and AVIF work if Windows can open them. Your pictures never leave your PC.
+Segue keeps its own copies, so you can move or delete the originals. JPG, PNG, BMP, GIF and TIFF always work; WebP, HEIC and AVIF work if Windows can open them. Finding the things in them is done on your PC by a small AI model, which runs for about a second while a pair is being prepared. Your pictures never leave your PC.
 
 ## What it costs your PC
 
@@ -35,7 +35,7 @@ Measured on one laptop: Ryzen 7 7730U with its built-in graphics, one 1920×1080
 | Memory at rest | about 8 MB, about 20 MB after the first unlock (the graphics driver keeps a cache) |
 | Graphics time per frame, built-in looks | 2.3 to 5.1 ms, depending on the style |
 | Graphics time per frame, your own pictures | 1.0 to 3.3 ms |
-| Program size | 1.5 MB |
+| Program size | 2 MB, and 4.6 MB for the model that finds things in your photos |
 
 A frame at 60 Hz has 16.7 ms. If frames cost too much, Segue lowers the size or the frame rate while things move. **Gentle** in Settings does that from the start, and if the graphics driver keeps failing Segue stops animating and shows still pictures. More in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
@@ -81,6 +81,6 @@ cargo build --release
 
 [Report a bug, suggest something or ask for a wallpaper](https://github.com/Upr1s1ng/segue/issues/new/choose). Segue has no accounts and goes online only to look for updates when you ask it to; [PRIVACY.md](PRIVACY.md) lists what it reads and keeps.
 
-[MIT licence](LICENSE). Not connected with Microsoft.
+[MIT licence](LICENSE). The model in `assets/model` is [U-2-Net](https://github.com/xuebinqin/U-2-Net) by Xuebin Qin and others, under the [Apache License 2.0](assets/model/u2netp-license.txt). Not connected with Microsoft.
 
 <sub>Built with help from Claude.</sub>

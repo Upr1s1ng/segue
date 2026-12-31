@@ -96,6 +96,9 @@ float4 ps_travel(V i) : SV_Target {
         // Where only one of the pictures knows, it is that one.
         w *= 1 - ka * (1 - kb);
         w = 1 - (1 - w) * (1 - kb * (1 - ka));
+        // Close to the edges of both, one that knows a little still counts more than one that knows nothing.
+        float2 say = float2(1 - w, w) * saturate(float2(ka, kb) * 8);
+        if (say.x + say.y > 1e-3) w = say.y / (say.x + say.y);
         float cover = lerp(own_a, own_b, w);
         // Its own light: the picture less what shows through from behind at soft edges.
         float oa = dot(wa4, 1) - (ca < 0 ? 0 : wa4[max(ca, 0)]), ob = dot(wb4, 1) - (cb < 0 ? 0 : wb4[max(cb, 0)]);

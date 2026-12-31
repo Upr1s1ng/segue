@@ -49,7 +49,7 @@ $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 '--- round 1: install, use, quit, uninstall'
 $p = Start-Process $Setup '/S' -PassThru -Wait
 Check "installer exit code $($p.ExitCode)" ($p.ExitCode -eq 0)
-Check 'program, uninstaller and shortcut there' ((Test-Path $exe) -and (Test-Path "$dir\uninstall.exe") -and (Test-Path $link))
+Check 'program, model, uninstaller and shortcut there' ((Test-Path $exe) -and (Test-Path "$dir\u2netp.onnx") -and (Test-Path "$dir\uninstall.exe") -and (Test-Path $link))
 Check 'both signed' (@(Get-AuthenticodeSignature $exe, "$dir\uninstall.exe" | ? { $_.SignerCertificate -and $_.Status -notin 'NotSigned', 'HashMismatch' }).Count -eq 2)
 Check 'listed in Installed apps' ((Get-ItemProperty $arp).DisplayName -eq 'Segue')
 Check 'no autostart unless asked for' (-not (RunValue))
