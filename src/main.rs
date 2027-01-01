@@ -2,6 +2,7 @@
 //! Segue: the lock screen comes alive and settles into the desktop.
 mod about;
 mod album;
+mod alive;
 mod app;
 mod blend;
 mod budget;

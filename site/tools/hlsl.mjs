@@ -15,6 +15,7 @@ uniform float t, pose, energy, beat, wave, wave_amp;
 uniform vec4 col[4];
 uniform vec3 tint;
 uniform float sat, light, alpha;
+uniform vec4 sound, turn;
 uniform highp sampler2D tex, cells, desk, arrive, relief, shift;
 in vec2 at_uv;
 out vec4 shown;
@@ -41,8 +42,11 @@ void sincos(vec2 x, out vec2 s, out vec2 c) { s = sin(x); c = cos(x); }
 `;
 
 const FINISH = `vec4 finish(vec3 c, float ring, vec4 pos) {
-    c = ring > 0. ? c + ring * (0.35 * c + 0.05 * col[3].rgb) : c * (1. + 0.35 * ring);
-    c = max(vec3(0), lerp(vec3(luma(c)), c, sat)) * tint * light * (1. + 0.18 * beat);
+    c = ring > 0. ? c * (1. + lerp(0.95, 0.55, paper()) * ring) + ring * 0.014 * col[3].rgb : lerp(vec3(luma(c)), c, 1. + 0.45 * ring) * (1. + 0.50 * ring);
+    float across = (pos.x / res.x - 0.5) * 2. + 0.45 * (pos.y / res.y - 0.5);
+    c *= 1. + 1.1 * turn.w * exp(-sq((across - lerp(1.5, -1.5, turn.z)) / 0.20));
+    c *= (1. + 0.34 * sound.x * ease(0., 0.25, luma(c))) * (1. - 0.22 * turn.y);
+    c = max(vec3(0), lerp(vec3(luma(c)), c, sat)) * tint * light;
     c = mix(0.8 + 0.2 * (1. - exp((0.8 - c) / 0.2)), c, lessThan(c, vec3(0.8)));
     c = mix(1.055 * pow(max(c, vec3(1e-6)), vec3(1. / 2.4)) - 0.055, c * 12.92, lessThan(c, vec3(0.0031308)));
     float n = fract(52.9829189 * fract(dot(floor(pos.xy), vec2(0.06711056, 0.00583715))));

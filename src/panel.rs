@@ -2,7 +2,7 @@
 //! Messages, mouse, keys and screen readers all become `In`; one `tick` and one `draw` do the rest.
 use crate::canvas::{color, Align, Canvas, Color, Font};
 use crate::controls::{self, caption, flyout, hit, items, rail, Dot, Edit, Id, Item, Kind, Model, R};
-use crate::engine::{smooth, Daytime, Engine, Event, Look};
+use crate::engine::{smooth, Daytime, Engine, Event, Look, Moment};
 use crate::budget::Budget;
 use crate::gfx::{Gfx, Pane, Quality, Surface};
 use crate::library::{self, Entry, Filter};
@@ -204,6 +204,9 @@ impl Ask {
 const PAGES: [&str; 3] = ["/blob/main/CHANGELOG.md", "/issues/new/choose", "/blob/main/PRIVACY.md"];
 
 const TIE_HELP: &str = "Drag from a thing in one picture to the same thing in the other";
+
+/// Said on the page with all reactions.
+const LISTENS: &str = "Without \"Bass and treble apart\" Segue only knows how loud it is. With it, Segue hears what this PC plays, never the microphone, and turns it into three numbers at once. No sound is recorded, stored or sent.";
 
 const NOT_REMOVED: &str = "The uninstaller did not start. Use Windows Settings > Apps > Installed apps instead.";
 
@@ -515,6 +518,9 @@ pub struct Panel {
     old: Option<Paint>,
     intro: Option<f64>,
     demo: Option<Demo>,
+    /// The page with all reactions is open, and the one that was tried last.
+    react: bool,
+    last: Id,
     animations: bool,
     blur: bool,
 
@@ -598,6 +604,8 @@ impl Panel {
             pick: None,
             edit: Edit::default(),
             dialog: None,
+            react: false,
+            last: Id::Charger,
             info: None,
             mouse: None,
             hot: None,
@@ -623,7 +631,12 @@ impl Panel {
     }
 
     fn daytime(s: &Settings) -> Daytime {
-        if s.time { Daytime::at(win::time_of_day().0).0 } else { Daytime::Any }
+        if s.daylight(s.paint().pics.is_some()) { Daytime::at(win::time_of_day().0).0 } else { Daytime::Any }
+    }
+
+    /// At what time of day the lock picture is drawn. The user's own is always shown as it is.
+    fn lock_time(&self) -> Daytime {
+        if self.seen.pics.is_some() { Daytime::Any } else { Self::daytime(&self.set) }
     }
 
     fn preferences(&mut self) {
@@ -705,6 +718,7 @@ impl Panel {
             room: self.room(),
             can_tie: self.scene().is_some() || self.tie.is_some(),
             tie: dots.as_deref(),
+            react: self.react,
             update: self.about.waiting.is_some(),
         })
     }
@@ -1316,6 +1330,9 @@ impl Panel {
     /// Change what the preview draws.
     fn wear(&mut self, paint: Paint) {
         let was = std::mem::replace(&mut self.seen, paint);
+        self.end_demo();
+        self.engine.on(Event::Pictures(paint.pics.is_some()), self.now);
+        self.engine.on(Event::Time(Self::daytime(&self.set)), self.now);
         if paint.pics.is_some() && paint.pics.map(|p| p.b) == was.pics.map(|p| p.b) {
             return; // the desktop stays the same
         }
@@ -1332,6 +1349,10 @@ impl Panel {
         if let (Some(p), Some(s)) = (self.seen.pics, &self.shown) {
             if !self.stage.gfx.has(&p, (s.a.w, s.a.h)) {
                 self.stage.gfx.load(&p, &s.a, &s.b, &s.maps)?;
+            }
+            let v = self.engine.view();
+            if v.overlay.is_none() && v.desktop.pose == 1.0 && v.desktop.stirred() && !self.stage.gfx.lively(&p, (s.b.w, s.b.h)) {
+                self.stage.gfx.enliven(&p, &s.b, &s.maps.alive)?;
             }
         }
         Ok(())
@@ -1604,7 +1625,7 @@ impl Panel {
             } else if let Some(i) = self.naming {
                 self.edit = Edit::default();
                 self.focus_on(Some(Id::Preset(i)));
-            } else if self.about.open {
+            } else if self.about.open || self.react && !self.lib.open {
                 self.press(Id::Back);
             } else if self.lib.open {
                 if self.focus == Some(Id::Find) && self.edit.len() > 0 {
@@ -1844,7 +1865,23 @@ impl Panel {
             }
             Id::Library => self.open_library(),
             Id::Back if self.about.open => self.close_about(),
-            Id::Back => self.close_library(),
+            Id::Back if self.lib.open => self.close_library(),
+            Id::Back | Id::React => {
+                self.close_pick();
+                self.focus_on(None);
+                (self.react, self.tie) = (id == Id::React, None);
+                self.arrange();
+                if self.keys {
+                    self.focus_on(Some(if self.react { Id::Charger } else { Id::React }));
+                }
+                if self.react {
+                    uia::announce("Reactions");
+                }
+            }
+            Id::Try(i) => {
+                let id = controls::REACTIONS[i.min(controls::REACTIONS.len() - 1)].0;
+                self.show_reaction(id);
+            }
             Id::Only(i) => {
                 self.lib.filter.style = i.checked_sub(1).and_then(|i| Style::ALL.get(i).copied());
                 self.sifted();
@@ -1943,13 +1980,18 @@ impl Panel {
                 }
             },
             Id::Own => self.restyle(|s| s.colors = None),
-            Id::Charger | Id::Battery | Id::Music | Id::Time | Id::Lock | Id::Games | Id::OverApps | Id::ToDesktop | Id::Daily => {
+            Id::Charger | Id::Battery | Id::Music | Id::Tones | Id::Time | Id::Song | Id::Device | Id::Return | Id::Lock | Id::Games | Id::OverApps | Id::ToDesktop | Id::Daily => {
                 let s = &mut self.set;
                 let v = match id {
                     Id::Charger => &mut s.charger,
                     Id::Battery => &mut s.battery,
                     Id::Music => &mut s.music,
+                    Id::Tones => &mut s.tones,
+                    Id::Time if s.mine => &mut s.time_own,
                     Id::Time => &mut s.time,
+                    Id::Song => &mut s.song,
+                    Id::Device => &mut s.device,
+                    Id::Return => &mut s.back,
                     Id::Lock => &mut s.lock,
                     Id::OverApps => &mut s.over_apps,
                     Id::ToDesktop => &mut s.to_desktop,
@@ -1961,7 +2003,14 @@ impl Panel {
                 self.lock_changed |= id == Id::Lock;
                 uia::toggled(id, on);
                 self.save_soon();
-                self.show_reaction(id, on);
+                if id == Id::Time {
+                    self.engine.on(Event::Time(Self::daytime(&self.set)), self.now);
+                }
+                if on {
+                    self.show_reaction(id);
+                } else {
+                    self.end_demo();
+                }
             }
             Id::Gentle(i) => {
                 self.set.gentle = Gentle::ALL[i.min(2)];
@@ -2131,6 +2180,7 @@ impl Panel {
                 (s.mine, s.pair) = (m.mine, m.pair);
             }
             (s.charger, s.battery, s.music, s.time) = (m.charger, m.battery, m.music, m.time);
+            (s.tones, s.time_own, s.song, s.device, s.back) = (m.tones, m.time_own, m.song, m.device, m.back);
             if lock {
                 s.lock = m.lock;
                 if m.lock {
@@ -2146,8 +2196,9 @@ impl Panel {
     // ---- The preview
 
     fn play(&mut self) {
-        (self.demo, self.framing, self.tie) = (None, None, None);
-        self.engine.on(Event::LockFrame(Self::daytime(&self.set)), self.now);
+        self.end_demo();
+        (self.framing, self.tie) = (None, None);
+        self.engine.on(Event::LockFrame(self.lock_time()), self.now);
         self.engine.on(Event::Lock, self.now);
         self.intro = Some(self.now);
     }
@@ -2155,50 +2206,50 @@ impl Panel {
     /// A push, so a change of speed or intensity can be seen. Pictures only move on their way into each other.
     fn show_motion(&mut self) {
         self.engine.on(Event::Motion(self.set.motion()), self.now);
+        if self.react {
+            return self.show_reaction(self.last);
+        }
         if self.seen.pics.is_some() && self.item(Id::Play).is_some_and(|i| i.enabled) {
             return self.play();
         }
         self.engine.on(Event::Restyle, self.now);
     }
 
-    fn show_reaction(&mut self, id: Id, on: bool) {
+    /// Show a reaction once in the preview, whether or not it is switched on.
+    fn show_reaction(&mut self, id: Id) {
         self.end_demo();
-        if id == Id::Time {
-            self.engine.on(Event::Time(Self::daytime(&self.set)), self.now);
-        }
-        if !on || self.playing() {
+        if self.playing() || !self.animations || self.safe() {
             return;
         }
-        let ms = match id {
-            Id::Charger => {
-                self.engine.on(Event::Charger(true), self.now);
-                return;
-            }
-            Id::Battery => {
-                self.engine.on(Event::LowBattery(true), self.now);
-                3500.0
-            }
-            Id::Music => {
-                self.engine.on(Event::Music { on: true, flow: !self.gentle() }, self.now);
-                4000.0
-            }
-            Id::Time => {
-                let d = if Self::daytime(&self.set) == Daytime::Dusk { Daytime::Night } else { Daytime::Dusk };
-                self.engine.on(Event::Time(d), self.now);
-                3500.0
-            }
+        let e = match id {
+            Id::Charger => Event::Charger(true),
+            Id::Battery => Event::LowBattery(true),
+            Id::Music | Id::Tones => Event::Music { on: true, flow: !self.gentle() || self.seen.pics.is_some() && self.set.gentle == Gentle::On },
+            Id::Time => Event::Time(if Self::daytime(&self.set) == Daytime::Dusk { Daytime::Night } else { Daytime::Dusk }),
+            Id::Song => Event::Moment(Moment::Song),
+            Id::Device => Event::Moment(Moment::Device),
+            Id::Return => Event::Moment(Moment::Back),
             _ => return,
+        };
+        self.last = id;
+        self.engine.on(e, self.now);
+        let ms = match id {
+            Id::Charger => 3500.0,
+            Id::Song | Id::Device | Id::Return => return,
+            _ => 6000.0,
         };
         self.demo = Some(Demo { id, until: self.now + ms });
     }
 
     fn end_demo(&mut self) {
-        match self.demo.take().map(|d| d.id) {
-            Some(Id::Battery) => self.engine.on(Event::LowBattery(false), self.now),
-            Some(Id::Music) => self.engine.on(Event::Music { on: false, flow: false }, self.now),
-            Some(Id::Time) => self.engine.on(Event::Time(Self::daytime(&self.set)), self.now),
-            _ => {}
-        }
+        let e = match self.demo.take().map(|d| d.id) {
+            Some(Id::Charger) => Event::Charger(false),
+            Some(Id::Battery) => Event::LowBattery(false),
+            Some(Id::Music | Id::Tones) => Event::Music { on: false, flow: false },
+            Some(Id::Time) => Event::Time(Self::daytime(&self.set)),
+            _ => return,
+        };
+        self.engine.on(e, self.now);
     }
 
     fn moving(&self) -> bool {
@@ -2220,9 +2271,12 @@ impl Panel {
             self.engine.on(Event::Unlock, now);
         }
         if let Some(d) = &self.demo {
-            if d.id == Id::Music {
-                // Made-up beat, two a second.
-                self.engine.on(Event::Loudness(0.35 + 0.65 * (-((now / 500.0).fract()) * 5.0).exp()), now);
+            // Made-up music, two beats a second, with a voice and a cymbal in between.
+            let hit = |at: f64, k: f64| (-(now / 500.0 + at).fract() * k).exp();
+            match d.id {
+                Id::Music if !self.set.tones => self.engine.on(Event::Loudness(0.35 + 0.65 * hit(0.0, 5.0)), now),
+                Id::Music | Id::Tones => self.engine.on(Event::Tones([hit(0.0, 5.0), 0.3 + 0.5 * hit(0.25, 2.0), 0.9 * hit(0.5, 6.0)]), now),
+                _ => {}
             }
             if now >= d.until || played {
                 self.end_demo();
@@ -2290,7 +2344,7 @@ impl Panel {
         let (mut lock, mut desk) = (0.0, desk);
         if let Some(t) = self.intro {
             let t = self.now - t;
-            look = Look::lock(Self::daytime(&self.set));
+            look = Look::lock(self.lock_time());
             look.blur = smooth(SHARP_MS, SHARP_MS + BLUR_MS, t) as f32;
             lock = 1.0 - smooth(SHARP_MS, SHARP_MS + 200.0, t) as f32;
             desk = 0.0;
@@ -2587,22 +2641,25 @@ impl Panel {
         let note = if self.safe() { "Still pictures only" } else if self.animations { "Changes apply right away" } else { "Animation effects are off in Windows" };
         c.text(self.reason().filter(|_| !self.safe() && self.animations).unwrap_or(note), controls::NOTE, Font::Small, Align::Right, true, t.soft)?;
 
-        for (s, x, y) in controls::headings(self.set.mine) {
+        for (s, x, y) in controls::headings(self.set.mine, self.react) {
             c.text(s, R::new(x, y, 300.0, 20.0), Font::Strong, Align::Left, false, t.text)?;
         }
-        for r in controls::cards(self.set.mine) {
+        for r in controls::cards(self.set.mine, self.react) {
             c.fill(r, 4.0, t.card);
             c.frame(r, 4.0, 1.0, t.line);
         }
-        for r in controls::lines(self.set.mine) {
+        for r in controls::lines(self.set.mine, self.react) {
             c.fill(r, 0.0, if r.h == 20.0 { t.ctl_line } else { t.line });
         }
 
-        c.text(&self.remark(), controls::REMARK, Font::Small, Align::Right, false, t.soft)?;
-
-        let g = controls::GENTLE;
-        c.text("Gentle", R::new(g.x + 14.0, g.y + 9.0, 190.0, 20.0), Font::Body, Align::Left, false, t.text)?;
-        c.text(self.gentle_note(), R::new(g.x + 14.0, g.y + 30.0, 196.0, 18.0), Font::Small, Align::Left, false, t.soft)?;
+        if self.react {
+            c.text(LISTENS, controls::LISTENS, Font::Small, Align::Left, true, t.soft)?;
+        } else {
+            c.text(&self.remark(), controls::REMARK, Font::Small, Align::Right, false, t.soft)?;
+            let g = controls::GENTLE;
+            c.text("Gentle", R::new(g.x + 14.0, g.y + 9.0, 190.0, 20.0), Font::Body, Align::Left, false, t.text)?;
+            c.text(self.gentle_note(), R::new(g.x + 14.0, g.y + 30.0, 196.0, 18.0), Font::Small, Align::Left, false, t.soft)?;
+        }
 
         let floats = |i: &&Item| matches!(i.id, Id::Shade | Id::Hue | Id::Hex | Id::Done | Id::Info | Id::Yes | Id::No);
         // While a dialog is up the list holds nothing else, but the window behind it still has to be there.
@@ -2663,7 +2720,7 @@ impl Panel {
                         c.text(g.encode_utf8(&mut [0; 4]), R::new(r.x + 12.0, r.y, 16.0, r.h), Font::Icon, Align::Middle, false, ink)?;
                         c.text(&i.name, R::new(r.x + 36.0, r.y, r.w - 38.0, r.h), Font::Body, Align::Left, false, ink)?;
                     }
-                    None => c.text(&i.name, r, Font::Body, Align::Middle, false, ink)?,
+                    None => c.text(if matches!(i.id, Id::Try(_)) { "Try" } else { &i.name }, r, Font::Body, Align::Middle, false, ink)?,
                 }
             }
             Kind::Icon(g) => {
@@ -4142,6 +4199,85 @@ mod tests {
         }
         p.draw().unwrap();
         assert!(!p.redraw, "nothing is drawn at rest");
+    }
+
+    /// What the big preview shows.
+    fn seen(p: &Panel) -> Vec<u8> {
+        p.stage.gfx.read(&p.stage.pane.picture, p.stage.big()).unwrap()
+    }
+
+    #[test]
+    fn every_reaction_has_a_switch_and_can_be_tried_with_one_press() {
+        let (mut p, _one) = panel(true, 1.0);
+        for mine in [false, true] {
+            if mine {
+                give(&mut p, &[sample("wide-colours.png")], None);
+                p.info = None;
+                worked(&mut p, "ready", calm);
+            }
+            wait(&mut p, 20_000.0);
+            click(&mut p, Id::React);
+            assert!(p.item(Id::Speed).is_none() && p.item(Id::Swap).is_none() && p.item(Id::Play).is_some());
+            assert_eq!(p.item(Id::Time).unwrap().kind, Kind::Toggle(!mine), "the user's own colours stay unless they ask");
+            p.draw().unwrap();
+            let rest = seen(&p);
+            for (i, (_, name)) in controls::REACTIONS.into_iter().enumerate() {
+                click(&mut p, Id::Try(i));
+                let mut shown = false;
+                for _ in 0..10 {
+                    wait(&mut p, 150.0);
+                    p.draw().unwrap();
+                    shown |= seen(&p) != rest;
+                }
+                assert!(shown, "{name} can be seen, mine: {mine}");
+                wait(&mut p, 25_000.0);
+                assert!(!p.moving(), "{name} ends, mine: {mine}");
+                p.draw().unwrap();
+                assert!(!mine || seen(&p) == rest, "{name} ends on exactly the picture");
+            }
+            key(&mut p, VK_ESCAPE);
+            assert!(!p.react && p.item(Id::Speed).is_some());
+        }
+        let was = settings::get();
+        click(&mut p, Id::React);
+        for (id, _) in controls::REACTIONS {
+            click(&mut p, id);
+        }
+        wait(&mut p, 300.0);
+        let s = settings::get();
+        assert_eq!((s.charger, s.battery, s.song, s.device, s.back), (!was.charger, !was.battery, !was.song, !was.device, !was.back));
+        assert!(s.time_own && s.time && !s.music, "the pictures have a switch of their own");
+        assert!(!p.item(Id::Tones).unwrap().enabled && !s.tones, "without music there is nothing to tell apart");
+        for (id, _) in controls::REACTIONS {
+            assert!(p.stage.canvas.width(controls::note(id).unwrap(), Font::Small) < p.item(id).unwrap().r.w - 70.0, "{id:?} fits");
+        }
+        // With the keyboard.
+        p.input(In::Press(Id::Back));
+        p.input(In::Focus(Id::React));
+        key(&mut p, VK_RETURN);
+        assert_eq!(p.focus, Some(Id::Charger));
+        key(&mut p, VK_TAB);
+        assert_eq!(p.focus, Some(Id::Try(0)));
+        key(&mut p, VK_SPACE);
+        assert!(p.engine.moving());
+        key(&mut p, VK_ESCAPE);
+        assert_eq!(p.focus, Some(Id::React));
+    }
+
+    /// Writes pictures of the page with all reactions.
+    #[test]
+    #[ignore]
+    fn reactions_page() {
+        for dark in [true, false] {
+            let (mut p, _one) = panel(dark, 1.5);
+            p.input(In::Leave);
+            wait(&mut p, 1500.0);
+            shot(&mut p, &format!("{}-react-button", if dark { "dark" } else { "light" }));
+            click(&mut p, Id::React);
+            click(&mut p, Id::Try(0));
+            wait(&mut p, 900.0);
+            shot(&mut p, &format!("{}-react", if dark { "dark" } else { "light" }));
+        }
     }
 
     #[test]

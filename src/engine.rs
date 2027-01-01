@@ -32,6 +32,14 @@ const SWELL: f64 = 3.5;
 /// A change of style or colours fades over this long.
 const SWAP: f64 = 900.0;
 const PULSE: f64 = 2600.0;
+/// A wave that is overtaken by the next one goes out over this long first.
+const LEAVE: f64 = 220.0;
+/// The light of the beat: how it rises and falls, and the least time between two rises. Two a second is well below the
+/// three that can harm, whatever the music does. Movement may follow every beat, light may not.
+const GLOW: (f64, f64) = (70.0, 260.0);
+const GLOW_APART: f64 = 480.0;
+/// Music takes hold of a picture, and lets go of it, this slowly.
+const STIR: f64 = 420.0;
 /// All shader rates are multiples of 0.01, so the picture repeats exactly here. Wrapping keeps f32 precise.
 const WRAP: f64 = 200.0 * std::f64::consts::PI;
 /// Longest step taken in one go, so a stall never makes the picture jump.
@@ -67,6 +75,12 @@ pub enum Event {
     /// `flow`: keep moving until the music stops, instead of a single push.
     Music { on: bool, flow: bool },
     Loudness(f64),
+    /// The same for low, middle and high tones apart.
+    Tones([f64; 3]),
+    /// Something short happened.
+    Moment(Moment),
+    /// The user's own pictures are shown, not a style.
+    Pictures(bool),
     Time(Daytime),
     /// The lock screen now shows a frame made at this time of day.
     LockFrame(Daytime),
@@ -79,6 +93,30 @@ pub enum Event {
     Safe(bool),
     /// End a transition at once, because the GPU cannot keep up or is gone.
     Abort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// The next song began.
+    Song,
+    /// A USB device or headphones were connected.
+    Device,
+    /// The screen is on again after a break.
+    Back,
+    /// Music began, but there is no power to follow it.
+    Swell,
+}
+
+impl Moment {
+    /// Over this long, then how long it takes to rise and when it begins to fall, ms.
+    const fn times(self) -> (f64, f64, f64) {
+        match self {
+            Self::Song => (2400.0, 700.0, 800.0),
+            Self::Device => (1900.0, 260.0, 1250.0),
+            Self::Back => (3200.0, 420.0, 600.0),
+            Self::Swell => (2600.0, 700.0, 900.0),
+        }
+    }
 }
 
 /// The user's sliders. Neither changes the lock frame or the picture at rest.
@@ -138,6 +176,16 @@ impl Daytime {
         }
     }
 
+    /// For the user's own pictures, whose colours somebody chose. Never brighter than the picture, so nothing is cut off.
+    fn mild(self) -> Tone {
+        match self {
+            Self::Any | Self::Day => [1.0; 5],
+            Self::Dawn => [1.0, 0.95, 0.92, 0.95, 0.99],
+            Self::Dusk => [1.0, 0.89, 0.76, 1.0, 0.96],
+            Self::Night => [0.86, 0.93, 1.0, 0.88, 0.80],
+        }
+    }
+
     fn tone(self) -> Tone {
         match self {
             Self::Any => [1.0; 5],
@@ -152,6 +200,8 @@ impl Daytime {
 /// Red, green, blue, saturation, light.
 pub type Tone = [f64; 5];
 const LOW: Tone = [1.12, 0.95, 0.84, 0.45, 0.80];
+/// The user's own picture: paler, not another colour.
+const PALE: Tone = [1.0, 1.0, 1.0, 0.45, 0.88];
 
 /// How one surface should look.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -164,6 +214,19 @@ pub struct Look {
     pub beat: f32,
     /// Charger ripple: radius and strength
     pub wave: (f32, f32),
+    /// Light of the beat. Slower than the beat itself, so it never flashes.
+    pub glow: f32,
+    /// Middle and high tones, 0..1
+    pub mid: f32,
+    pub high: f32,
+    /// How much music stirs a picture of the user's, 0..1
+    pub stir: f32,
+    /// A glance aside and back, 0..1..0
+    pub glide: f32,
+    /// Coming back from a break, 0..1..0
+    pub wake: f32,
+    /// A glint: how far along it is, 0..1, and how strong
+    pub glint: (f32, f32),
     pub tone: [f32; 5],
     /// 1 = full blur, 0 = sharp
     pub blur: f32,
@@ -171,8 +234,13 @@ pub struct Look {
 }
 
 impl Look {
-    fn still(clock: f64, pose: f32, d: Daytime) -> Self {
-        Self { clock: clock as f32, pose, energy: 0.0, beat: 0.0, wave: (0.0, 0.0), tone: d.tone().map(|v| v as f32), blur: 0.0, alpha: 1.0 }
+    pub(crate) fn still(clock: f64, pose: f32, d: Daytime) -> Self {
+        Self { clock: clock as f32, pose, energy: 0.0, beat: 0.0, wave: (0.0, 0.0), glow: 0.0, mid: 0.0, high: 0.0, stir: 0.0, glide: 0.0, wake: 0.0, glint: (0.0, 0.0), tone: d.tone().map(|v| v as f32), blur: 0.0, alpha: 1.0 }
+    }
+
+    /// Something is going on that the picture at rest does not show. Light and colour of the day do not count.
+    pub fn stirred(&self) -> bool {
+        [self.beat, self.wave.1, self.glow, self.mid, self.high, self.stir, self.glide, self.wake, self.glint.1].iter().any(|v| *v != 0.0)
     }
 
     /// The picture on the lock screen.
@@ -246,7 +314,18 @@ pub struct Engine {
     pose: Spring,
     tone: [Spring; 5],
     beat: Spring,
-    loud: f64,
+    /// Low, middle and high tones.
+    loud: [f64; 3],
+    mid: Spring,
+    high: Spring,
+    glow: Spring,
+    /// Where the light of the beat is heading, and for how long it has not risen, ms.
+    lit: f64,
+    unlit: f64,
+    stir: Spring,
+    /// Age in ms of each moment that is going on, in the order of `Moment`.
+    moments: [Option<f64>; 4],
+    picture: bool,
     flow: bool,
     music: bool,
     low: bool,
@@ -254,6 +333,8 @@ pub struct Engine {
     lock_time: Daytime,
     /// Plugged in?, age in ms
     pulse: Option<(bool, f64)>,
+    /// The next one, and for how long the one before has been going out for it.
+    after: Option<(bool, f64)>,
     swap: Option<f64>,
     now: f64,
 }
@@ -286,13 +367,22 @@ impl Engine {
             pose: Spring::at(1.0),
             tone: time.tone().map(Spring::at),
             beat: Spring::default(),
-            loud: 0.0,
+            loud: [0.0; 3],
+            mid: Spring::default(),
+            high: Spring::default(),
+            glow: Spring::default(),
+            lit: 0.0,
+            unlit: GLOW_APART,
+            stir: Spring::default(),
+            moments: [None; 4],
+            picture: false,
             flow: false,
             music: false,
             low: false,
             time,
             lock_time: time,
             pulse: None,
+            after: None,
             swap: None,
             now,
         }
@@ -367,7 +457,18 @@ impl Engine {
     }
 
     fn tone_goal(&self) -> Tone {
-        let (t, l) = (self.time.tone(), if self.low { LOW } else { [1.0; 5] });
+        // No further than the intensity allows. Above the normal one there is nothing left to take away.
+        let part = |t: Tone, k: f64| t.map(|v| 1.0 + (v - 1.0) * k);
+        let k = self.next.power.min(1.0);
+        if self.picture {
+            // Without a layer of ours the wallpaper is the user's own picture, and that is how it stays.
+            if !self.layer || !self.animate {
+                return [1.0; 5];
+            }
+            let (t, l) = (part(self.time.mild(), k), if self.low { part(PALE, k) } else { [1.0; 5] });
+            return std::array::from_fn(|i| t[i] * l[i]);
+        }
+        let (t, l) = (self.time.tone(), if self.low { part(LOW, k) } else { [1.0; 5] });
         std::array::from_fn(|i| t[i] * l[i])
     }
 
@@ -455,7 +556,11 @@ impl Engine {
             Event::Layer(on) => self.layer = on,
             Event::Charger(plugged) => {
                 if self.react(KICK) {
-                    self.pulse = Some((plugged, 0.0));
+                    match self.pulse {
+                        // The one that is running goes out first. Of several in a row only the last one counts.
+                        Some(_) => self.after = Some((plugged, self.after.map_or(0.0, |a| a.1))),
+                        None => self.pulse = Some((plugged, 0.0)),
+                    }
                 }
             }
             Event::LowBattery(low) => {
@@ -465,13 +570,22 @@ impl Engine {
                 }
             }
             Event::Music { on, flow } => {
-                if on && !self.music {
-                    self.react(KICK);
+                if on && !self.music && self.react(KICK) && self.picture && !flow {
+                    self.begin(Moment::Swell);
                 }
                 self.music = on;
                 self.flow = on && flow;
             }
-            Event::Loudness(l) => self.loud = l.clamp(0.0, 1.0),
+            // Without the tones apart, the middle ones are taken to follow at a distance. The high ones nobody can guess.
+            Event::Loudness(l) => self.loud = [l, 0.5 * l, 0.0].map(|v| v.clamp(0.0, 1.0)),
+            Event::Tones(t) => self.loud = t.map(|v| v.clamp(0.0, 1.0)),
+            Event::Moment(m) => {
+                let push = if m == Moment::Back { KICK } else { 0.5 * KICK };
+                if self.react(push) {
+                    self.begin(m);
+                }
+            }
+            Event::Pictures(p) => self.picture = p,
             Event::Time(d) => {
                 if self.time != d {
                     self.time = d;
@@ -507,12 +621,40 @@ impl Engine {
 
     /// Give the fluid a push, if someone can see it.
     fn react(&mut self, push: f64) -> bool {
-        let seen = self.phase == Phase::Live && self.awake() && self.layer && !self.paused;
-        if seen {
+        let seen = self.phase == Phase::Live && self.awake() && self.layer && !self.paused && self.next.power > 0.0;
+        // Nothing in a picture follows the clock by itself.
+        if seen && !self.picture {
             self.goal += push * self.motion.power;
             self.tau = self.tau.max(DRIFT / self.motion.speed);
         }
         seen
+    }
+
+    /// One that is going on already is not begun again: that would be a step.
+    fn begin(&mut self, m: Moment) {
+        self.moments[m as usize].get_or_insert(0.0);
+    }
+
+    /// Nothing of music, charger or a moment is left.
+    fn hush(&mut self) {
+        (self.beat, self.mid, self.high, self.glow, self.stir) = Default::default();
+        (self.lit, self.unlit) = (0.0, GLOW_APART);
+        (self.pulse, self.after, self.moments) = (None, None, [None; 4]);
+    }
+
+    /// The same as a question.
+    fn hushed(&self) -> bool {
+        [self.beat, self.mid, self.high, self.glow, self.stir] == [Spring::default(); 5] && self.pulse.is_none() && self.moments == [None; 4]
+    }
+
+    /// Music may move the user's picture: only once it stands there by itself, so that it sets in from nothing.
+    fn stirring(&self) -> bool {
+        self.picture && self.flowing() && !self.playing() && self.pose == Spring::at(1.0)
+    }
+
+    /// Begin at rest.
+    pub fn settle(&mut self) {
+        self.snap();
     }
 
     /// Jump to where everything is heading. Behind the lock screen, or with animations off.
@@ -520,8 +662,7 @@ impl Engine {
         self.clock = Spring::at(self.goal);
         self.pose = Spring::at(1.0);
         self.tone = self.tone_goal().map(Spring::at);
-        self.beat = Spring::default();
-        self.pulse = None;
+        self.hush();
         self.swap = None;
     }
 
@@ -546,15 +687,14 @@ impl Engine {
     }
 
     fn flowing(&self) -> bool {
-        self.flow && self.layer && !self.paused && self.animate
+        self.flow && self.layer && !self.paused && self.animate && self.next.power > 0.0
     }
 
     fn at_rest(&self) -> bool {
-        self.clock == Spring::at(self.goal)
+        (self.picture || self.clock == Spring::at(self.goal))
             && self.pose == Spring::at(1.0)
             && self.tone == self.tone_goal().map(Spring::at)
-            && self.beat == Spring::default()
-            && self.pulse.is_none()
+            && self.hushed()
             && self.swap.is_none()
             && !self.flowing()
     }
@@ -590,8 +730,7 @@ impl Engine {
                 self.tau = if self.layer { SURGE } else { SURGE_STILL } / speed;
                 self.pose = Spring::at(0.0);
                 self.tone = self.lock_time.tone().map(Spring::at);
-                self.beat = Spring::default();
-                self.pulse = None;
+                self.hush();
                 self.swap = None;
                 return;
             } else if *started && t < lead(kind) && dismissed.is_none() {
@@ -619,10 +758,44 @@ impl Engine {
         for (s, g) in self.tone.iter_mut().zip(goal) {
             s.step(g, tau, dt);
         }
-        let loud = if flowing { self.loud } else { 0.0 };
-        self.beat.step(loud, if loud > self.beat.x { BEAT.0 } else { BEAT.1 }, dt);
+        let stirring = self.stirring();
+        // With little battery left it goes calmly.
+        let calm = if self.picture && self.low { 0.55 } else { 1.0 };
+        let [loud, mid, high] = if if self.picture { stirring } else { flowing } { self.loud.map(|v| v * calm) } else { [0.0; 3] };
+        let at = |s: &Spring, v: f64, (up, down): (f64, f64)| if v > s.x { up } else { down };
+        self.beat.step(loud, at(&self.beat, loud, BEAT), dt);
+        self.mid.step(mid, at(&self.mid, mid, (90.0, 240.0)), dt);
+        self.high.step(high, at(&self.high, high, (40.0, 160.0)), dt);
+        self.stir.step(if stirring { calm } else { 0.0 }, STIR, dt);
+        self.unlit += dt;
+        if loud > self.lit && (self.unlit >= GLOW_APART || self.unlit < GLOW.0) {
+            // The first moments of a rise still find out how far it goes.
+            self.unlit = if self.unlit >= GLOW_APART { 0.0 } else { self.unlit };
+            self.lit = loud;
+        } else if self.unlit >= GLOW.0 {
+            self.lit = loud.min(self.lit);
+        }
+        self.glow.step(self.lit, at(&self.glow, self.lit, GLOW), dt);
         self.pulse = self.pulse.map(|(p, age)| (p, age + dt * speed)).filter(|(_, age)| *age < PULSE);
+        self.after = self.after.map(|(p, gone)| (p, gone + dt));
+        if let Some((p, _)) = self.after.filter(|(_, gone)| *gone >= LEAVE || self.pulse.is_none()) {
+            (self.pulse, self.after) = (Some((p, 0.0)), None);
+        }
+        for (m, age) in [Moment::Song, Moment::Device, Moment::Back, Moment::Swell].into_iter().zip(&mut self.moments) {
+            *age = age.map(|a| a + dt).filter(|a| *a < m.times().0);
+        }
         self.swap = self.swap.map(|age| age + dt).filter(|age| *age < SWAP);
+        if self.picture && self.at_rest() {
+            // Nobody sees the clock of a picture, but `arrived` looks at it.
+            self.goal = self.clock.x.max(REST);
+            self.clock = Spring::at(self.goal);
+        }
+    }
+
+    /// How strong a moment is now, 0..1..0, and how far along, 0..1.
+    fn moment(&self, m: Moment) -> (f64, f64) {
+        let (long, up, down) = m.times();
+        self.moments[m as usize].map_or((0.0, 0.0), |a| (smooth(0.0, up, a) * (1.0 - smooth(down, long, a)), a / long))
     }
 
     /// Fluid speed as a share of the fastest the unlock surge ever gets.
@@ -634,15 +807,27 @@ impl Engine {
         let power = self.motion.power;
         let wave = self.pulse.map_or((0.0, 0.0), |(plugged, age)| {
             let out = 1.0 - (1.0 - (age / PULSE)).powi(3);
-            let amp = smooth(0.0, 450.0, age) * (1.0 - smooth(900.0, PULSE, age)) * power;
+            let left = self.after.map_or(1.0, |(_, gone)| 1.0 - smooth(0.0, LEAVE, gone));
+            let amp = smooth(0.0, 450.0, age) * (1.0 - smooth(900.0, PULSE, age)) * power * left;
             if plugged { (2.6 * out, amp) } else { (2.6 * (1.0 - out), -amp) }
         });
+        let strong = |m: Moment| self.moment(m).0 * power;
+        let glint = self.moment(Moment::Device);
+        // A picture at rest is the same picture whatever the clock says.
+        let still = self.picture && self.pose.x == 1.0 && self.hushed();
         Look {
-            clock: self.clock.x as f32,
+            clock: if still { REST } else { self.clock.x } as f32,
             pose: self.pose.x as f32,
-            energy: (self.speed().powi(2) * power) as f32, // squared, so the extra swing builds up from nothing
-            beat: (self.beat.x * power) as f32,
+            energy: if still { 0.0 } else { self.speed().powi(2) * power } as f32, // squared, so the extra swing builds up from nothing
+            beat: (self.beat.x * power + 0.5 * strong(Moment::Swell)) as f32,
             wave: (wave.0 as f32, wave.1 as f32),
+            glow: (self.glow.x * power + 0.6 * strong(Moment::Swell)) as f32,
+            mid: (self.mid.x * power) as f32,
+            high: (self.high.x * power) as f32,
+            stir: (self.stir.x * power) as f32,
+            glide: strong(Moment::Song) as f32,
+            wake: strong(Moment::Back) as f32,
+            glint: (smooth(0.0, 1.0, glint.1) as f32, (glint.0 * power) as f32),
             tone: self.tone.map(|s| s.x as f32),
             blur: 0.0,
             alpha: 1.0,
@@ -658,7 +843,8 @@ impl Engine {
             prepare,
             swap: self.swap.map_or(0.0, |age| 1.0 - smooth(0.0, SWAP, age)) as f32,
             gap: match self.speed() {
-                _ if self.playing() || self.pulse.is_some() || self.swap.is_some() => 12.0,
+                _ if self.playing() || self.pulse.is_some() || self.swap.is_some() || self.moments != [None; 4] => 12.0,
+                _ if self.picture => if self.hushed() && !self.flowing() { 62.0 } else { 30.0 },
                 s if s < 0.012 => 62.0,
                 s if s < 0.1 => 30.0,
                 _ => 12.0, // on fast screens this skips refreshes and stays at 60 to 72 fps
@@ -1161,6 +1347,82 @@ mod tests {
         run(&mut e, 61_000.0, 80_000.0, |_, _| {});
         assert!(!e.moving());
         assert_eq!(e.view().desktop.beat, 0.0);
+    }
+
+    /// The user's own picture on the desktop.
+    fn pictured() -> Engine {
+        let mut e = engine();
+        e.on(Event::Pictures(true), 0.0);
+        e.settle();
+        assert!(!e.moving());
+        e
+    }
+
+    #[test]
+    fn reactions_wait_until_the_picture_has_arrived() {
+        let mut e = pictured();
+        e.on(Event::Lock, 0.0);
+        e.on(Event::Unlock, 1000.0);
+        e.on(Event::Music { on: true, flow: true }, 1300.0);
+        let mut first = None;
+        for t in (1000..15_000).step_by(10).map(f64::from) {
+            e.tick(t);
+            e.on(Event::Tones([1.0, 0.8, 0.8]), t);
+            if t == 1500.0 {
+                e.on(Event::Moment(Moment::Song), t);
+            }
+            let (v, d) = (e.view(), e.view().desktop);
+            if v.overlay.is_some() || d.pose != 1.0 {
+                assert!([d.beat, d.mid, d.high, d.stir, d.glide] == [0.0; 5] && v.overlay.is_none_or(|o| !o.stirred()), "the last frame of an unlock is exactly the picture, at {t}");
+            } else if first.is_none() && d.stirred() {
+                first = Some(t);
+                assert!(d.stir < 0.1 && d.beat * d.stir < 0.1, "and from there music sets in softly: {d:?}");
+            }
+        }
+        assert!(first.is_some() && e.view().desktop.stir > 0.5, "music goes on");
+        // A new unlock in the middle of it begins with the lock picture, as always.
+        e.on(Event::Lock, 15_000.0);
+        e.on(Event::Unlock, 16_000.0);
+        assert!(!e.view().overlay.unwrap().stirred() && !e.view().desktop.stirred());
+    }
+
+    #[test]
+    fn nothing_reacts_where_nobody_sees_it() {
+        let all = [Event::Charger(true), Event::Moment(Moment::Song), Event::Moment(Moment::Device), Event::Moment(Moment::Back), Event::Music { on: true, flow: true }];
+        for why in [Event::Animations(false), Event::Display(false), Event::Fullscreen(true), Event::Lock, Event::Motion(Motion { speed: 1.0, power: 0.0 })] {
+            for pictures in [false, true] {
+                let mut e = if pictures { pictured() } else { engine() };
+                e.on(why, 0.0);
+                run(&mut e, 0.0, 10_000.0, |_, _| {});
+                all.iter().for_each(|ev| e.on(*ev, 10_000.0));
+                for t in (10_000..10_500).step_by(10).map(f64::from) {
+                    e.on(Event::Loudness(1.0), t);
+                    e.tick(t);
+                    assert!(!e.view().desktop.stirred() && !e.moving(), "{why:?}, pictures: {pictures}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn light_never_rises_more_than_about_twice_a_second() {
+        for every in [500.0, 300.0, 120.0] {
+            let mut e = pictured();
+            e.on(Event::Music { on: true, flow: true }, 0.0);
+            let (mut was, mut rising, mut rises) = (0.0, false, vec![]);
+            for t in (0..20_000).step_by(10).map(f64::from) {
+                e.tick(t);
+                e.on(Event::Loudness((-(t % every) / 50.0).exp()), t);
+                let g = e.view().desktop.glow;
+                if g > was + 0.001 && !rising {
+                    rises.push(t);
+                }
+                rising = g > was + 0.001;
+                was = g;
+            }
+            assert!(rises.len() > 10, "every {every}: {}", rises.len());
+            assert!(rises.windows(2).all(|w| w[1] - w[0] > 400.0), "every {every}: {rises:?}");
+        }
     }
 
     #[test]

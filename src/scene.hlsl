@@ -18,6 +18,8 @@ cbuffer C : register(b0) {
     float2 part;    // share of the source texture that holds the picture
     float lod;      // mip level to read
     float pad;
+    float4 sound;   // light of the beat; middle and high tones; how much music stirs a picture
+    float4 turn;    // a glance aside; coming back; a glint: how far it is, how strong
 };
 Texture2D tex : register(t0);
 Texture2D cells : register(t1);  // random corners of each noise cell, made in gfx.rs
@@ -39,23 +41,38 @@ float3 unroot(float3 c) { return pow(max(c, 1e-6), 2.4); }
 /// Fine detail is mixed as roots, close to how the finished picture is stored. Then a line that is only part of a
 /// pixel wide counts as much as the same line in a bigger picture that is blurred afterwards.
 float3 mix(float3 a, float3 b, float x) { return unroot(lerp(root(a), root(b), x)); }
+/// Light and colour of the day and of a low battery over the user's own picture `c`, in squared light.
+/// Without either the picture is left alone to the last bit.
+float3 toned(float3 c) { return max(0, lerp(luma(c).xxx, c, sat)) * tint * light; }
+bool plain() { return tint.r == 1 && tint.g == 1 && tint.b == 1 && sat == 1 && light == 1; }
 /// 0 on a dark background, 1 on a light one.
 float paper() { return smoothstep(0.10, 0.45, luma(col[0].rgb)); }
 /// The background darkens towards its corners. On a light one the same amount would look like dirt.
 float corner(float v) { return lerp(v, 1 + 0.22 * (v - 1.05), paper()); }
 
 /// y runs from -1 (top) to 1, x as wide as the screen. The ripple bends whatever is drawn after it.
+/// `ring`: > 0 light of the charger on its way up, < 0 what it leaves behind on its way out.
 float2 plane(float2 uv, out float ring) {
     float2 p = (uv - 0.5) * float2(res.x / res.y, 1) * 2;
+    p = p * (1 - 0.05 * turn.y) + float2(0.13 * turn.x, 0);
     float2 d = p - float2(0, 1.2);
     float r = length(d) + 1e-4;
-    ring = wave_amp * exp(-sq((r - wave) / 0.34));
-    return p - d / r * ring * 0.09;
+    float ahead = r - wave;
+    float front = abs(wave_amp) * exp(-sq(ahead / (ahead > 0 ? 0.27 : 0.48)));
+    // On a light background light only shows next to some shade.
+    ring = wave_amp > 0 ? front - 0.45 * paper() * wave_amp * exp(-sq((ahead - 0.40) / 0.24))
+                        : wave_amp * smoothstep(-0.25, 0.38, ahead) * exp(-max(0, ahead) * 0.55);
+    return p - d / r * front * (wave_amp > 0 ? 0.13 : -0.10);
 }
 
 float4 finish(float3 c, float ring, float4 pos) {
-    c = ring > 0 ? c + ring * (0.35 * c + 0.05 * col[3].rgb) : c * (1 + 0.35 * ring);
-    c = max(0, lerp(luma(c).xxx, c, sat)) * tint * light * (1 + 0.18 * beat);
+    // What is there lights up by itself. Only a trace of light lies on an empty background.
+    c = ring > 0 ? c * (1 + lerp(0.95, 0.55, paper()) * ring) + ring * 0.014 * col[3].rgb : lerp(luma(c).xxx, c, 1 + 0.45 * ring) * (1 + 0.50 * ring);
+    // A glint runs over it from the right, and the beat glows where it is bright already.
+    float across = (pos.x / res.x - 0.5) * 2 + 0.45 * (pos.y / res.y - 0.5);
+    c *= 1 + 1.1 * turn.w * exp(-sq((across - lerp(1.5, -1.5, turn.z)) / 0.20));
+    c *= (1 + 0.34 * sound.x * smoothstep(0, 0.25, luma(c))) * (1 - 0.22 * turn.y);
+    c = max(0, lerp(luma(c).xxx, c, sat)) * tint * light;
     c = c < 0.8 ? c : 0.8 + 0.2 * (1 - exp((0.8 - c) / 0.2)); // soft shoulder instead of clipping
     c = c < 0.0031308 ? c * 12.92 : 1.055 * pow(max(c, 1e-6), 1 / 2.4) - 0.055;
     // Fixed pattern, so smooth gradients never band and a frozen frame stays bit-identical.

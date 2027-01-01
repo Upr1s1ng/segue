@@ -1,4 +1,5 @@
 //! One Direct3D 11 device and the fluid shaders, drawing to any number of surfaces.
+use crate::alive::{self, Alive};
 use crate::blend::{Blend, Kind};
 use crate::engine::Look;
 use crate::log;
@@ -38,6 +39,10 @@ struct Params {
     part: [f32; 2],
     lod: f32,
     pad: f32,
+    /// Light of the beat, middle tones, high tones, how much music stirs a picture.
+    sound: [f32; 4],
+    /// A glance aside, coming back, a glint and its strength.
+    turn: [f32; 4],
 }
 
 /// What an overlay pass reads and how. The default is a plain, sharp copy.
@@ -91,6 +96,8 @@ pub struct Gfx {
     clock: Clock,
     /// Only while something moves: at rest the pictures are where they are shown and nowhere else.
     pairs: RefCell<Vec<Pair>>,
+    /// Only while the desktop reacts to something.
+    alive: RefCell<Vec<Live>>,
 }
 
 /// What draws one style.
@@ -123,6 +130,16 @@ struct Pair {
     ps: ID3D11PixelShader,
     /// Only for `Turn::Grains`: what draws the strokes, and how many there are.
     strokes: Option<(Program, u32)>,
+}
+
+/// Picture B taken apart on the GPU, so that it can react.
+struct Live {
+    pics: Pics,
+    size: (u32, u32),
+    b: ID3D11ShaderResourceView,
+    rest: [Option<ID3D11ShaderResourceView>; 2],
+    what: Alive,
+    ps: ID3D11PixelShader,
 }
 
 /// What works out where everything is in a frame.
@@ -158,6 +175,17 @@ impl Clock {
 #[cfg(not(test))]
 fn turn_code(t: Turn) -> &'static [u8] {
     TURNS[t as usize]
+}
+
+#[cfg(not(test))]
+fn alive_code() -> &'static [u8] {
+    include_bytes!(concat!(env!("OUT_DIR"), "/alive.cso"))
+}
+
+#[cfg(test)]
+fn alive_code() -> &'static [u8] {
+    let built: &'static [u8] = include_bytes!(concat!(env!("OUT_DIR"), "/alive.cso"));
+    tests::fresh(&["alive"], "ps_alive").map_or(built, |v| v.leak())
 }
 
 #[cfg(not(test))]
@@ -367,6 +395,7 @@ impl Gfx {
                 cells: cells(&dev)?,
                 styles: Default::default(),
                 pairs: RefCell::new(vec![]),
+                alive: RefCell::new(vec![]),
                 ps_overlay: made(over)?,
                 cb: made(cb)?,
                 stage: made(stage)?,
@@ -460,6 +489,21 @@ impl Gfx {
         Ok(())
     }
 
+    /// Hand over what the desktop picture needs to react on screens of this size.
+    pub fn enliven(&self, pics: &Pics, b: &Img, a: &Alive) -> Result<()> {
+        let rest = match &a.back {
+            Some(back) => [Some(self.mipped(back.w, back.h, DXGI_FORMAT_R8G8B8A8_UNORM, bytes(&a.cut))?), Some(self.picture(back)?)],
+            None => [None, None],
+        };
+        let what = Alive { things: a.things.clone(), loose: a.loose.clone(), cut: vec![], back: None, light: a.light, mean: a.mean };
+        self.alive.borrow_mut().push(Live { pics: *pics, size: (b.w, b.h), b: self.picture(b)?, rest, what, ps: self.pixel(alive_code())? });
+        Ok(())
+    }
+
+    pub fn lively(&self, pics: &Pics, size: (u32, u32)) -> bool {
+        self.alive.borrow().iter().any(|p| p.pics == *pics && p.size == size)
+    }
+
     fn pixel(&self, code: &[u8]) -> Result<ID3D11PixelShader> {
         let mut p = None;
         unsafe { self.dev.CreatePixelShader(code, None, Some(&mut p))? };
@@ -473,6 +517,7 @@ impl Gfx {
     /// Free all pictures but these.
     pub fn keep(&self, pics: &[Pics]) {
         self.pairs.borrow_mut().retain(|p| pics.contains(&p.pics));
+        self.alive.borrow_mut().retain(|p| pics.contains(&p.pics));
     }
 
     fn cutout(&self, s: &travel::Side) -> Result<ID3D11ShaderResourceView> {
@@ -809,12 +854,28 @@ impl Gfx {
                 wave: l.wave.into(),
                 colors: p.colors.map(|c| [linear(c[0]), linear(c[1]), linear(c[2]), 1.0]),
                 tone: l.tone,
+                sound: [l.glow, l.mid, l.high, l.stir],
+                turn: [l.glide, l.wake, l.glint.0, l.glint.1],
                 alpha,
                 ..Params::default()
             };
             // Meant for a screen of this shape, and as near in size as there is.
             let shape = |s: (u32, u32)| (s.0 as f32 / s.1 as f32).ln();
-            let fit = |q: &&Pair| (((shape(q.size) - shape(size)).abs() * 25.0).round() as u32, q.size.0.abs_diff(size.0));
+            let near = |q: (u32, u32)| (((shape(q) - shape(size)).abs() * 25.0).round() as u32, q.0.abs_diff(size.0));
+            let fit = |q: &&Pair| near(q.size);
+            // Where the desktop has arrived, B is by itself.
+            let alive = self.alive.borrow();
+            if let Some(a) = p.pics.filter(|_| l.pose == 1.0).and_then(|p| alive.iter().filter(|q| q.pics == p).min_by_key(|q| near(q.size))) {
+                let f = travel::Frame::carrying::<alive::Frame>(&a.what.frame(l, a.size));
+                unsafe {
+                    self.ctx.PSSetShaderResources(2, Some(&a.rest));
+                    self.ctx.UpdateSubresource(&self.stage, 0, None, &f as *const _ as _, 0, 0);
+                    self.ctx.PSSetConstantBuffers(1, Some(&[Some(self.stage.clone())]));
+                }
+                self.pass(to, size, (&self.vs, &a.ps), Some(&a.b), params);
+                unsafe { self.ctx.PSSetShaderResources(2, Some(&[const { None }; SLOTS])) };
+                return;
+            }
             let all = self.pairs.borrow();
             match p.pics.and_then(|p| all.iter().filter(|q| q.pics == p).min_by_key(fit)) {
                 Some(pair) => {
@@ -957,7 +1018,7 @@ impl Gfx {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Daytime, Engine, Event};
+    use crate::engine::{Daytime, Engine, Event, Moment};
     use crate::palette::save_png;
     use windows::Win32::System::Com::*;
 
@@ -1347,8 +1408,9 @@ mod tests {
             load(&g, &a, &b, &mut m);
             for t in Turn::ALL {
                 let p = pictures(t);
-                let mut e = unlocked(Daytime::Dusk, Daytime::Night);
-                assert!(a.px == g.capture(size, &p, &Look::lock(Daytime::Dusk)).unwrap(), "{t:?}: the lock picture");
+                let mut e = unlocked(Daytime::Any, Daytime::Any);
+                e.on(Event::Pictures(true), 0.0);
+                assert!(a.px == g.capture(size, &p, &Look::lock(Daytime::Any)).unwrap(), "{t:?}: the lock picture");
                 assert!(a.px == g.capture(size, &p, &e.view().desktop).unwrap(), "{t:?}: first frame");
                 assert!(a.px == through(&g, size, &p, &Look { blur: 0.0, ..e.view().overlay.unwrap() }, Quality::EXACT), "{t:?}: through the overlay");
                 run(&mut e, 0, 20_000);
@@ -1900,6 +1962,250 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Without a graphics card everything takes long, so some tests look at fewer cases.
+    fn slow() -> bool {
+        std::env::var_os("SEGUE_SOFT").is_some()
+    }
+
+    /// The second of `two` standing on the desktop, ready to react.
+    fn standing(soft: bool, size: (u32, u32)) -> (Gfx, Img, Paint) {
+        let g = make(soft);
+        let (_, b, m) = two(size);
+        let p = pictures(Turn::Melt);
+        assert!(!m.alive.things.is_empty(), "the disc is a thing of its own");
+        g.enliven(&p.pics.unwrap(), &b, &m.alive).unwrap();
+        (g, b, p)
+    }
+
+    #[test]
+    fn a_picture_is_exactly_itself_again_after_every_reaction() {
+        let music = |on| Event::Music { on, flow: on };
+        let all: Vec<(&str, Vec<(u32, Event)>)> = vec![
+            ("plugged in", vec![(0, Event::Charger(true))]),
+            ("unplugged", vec![(0, Event::Charger(false))]),
+            ("in and out and in", vec![(0, Event::Charger(true)), (300, Event::Charger(false)), (900, Event::Charger(true))]),
+            ("low battery", vec![(0, Event::LowBattery(true)), (3000, Event::LowBattery(false))]),
+            ("dusk", vec![(0, Event::Time(Daytime::Dusk)), (12_000, Event::Time(Daytime::Any))]),
+            ("night, then day", vec![(0, Event::Time(Daytime::Night)), (900, Event::Time(Daytime::Day))]),
+            ("next song", vec![(0, Event::Moment(Moment::Song))]),
+            ("device", vec![(0, Event::Moment(Moment::Device))]),
+            ("back", vec![(0, Event::Moment(Moment::Back))]),
+            ("one swell", vec![(0, Event::Music { on: true, flow: false }), (3000, music(false))]),
+            ("music", vec![(0, music(true)), (100, Event::Tones([0.9, 0.6, 0.8])), (400, Event::Tones([0.1, 0.2, 0.0])), (600, Event::Tones([1.0, 0.5, 0.3])), (3000, music(false))]),
+            ("all at once", vec![
+                (0, music(true)), (50, Event::Tones([1.0, 1.0, 1.0])), (200, Event::Charger(false)), (250, Event::LowBattery(true)), (300, Event::Moment(Moment::Song)),
+                (400, Event::Moment(Moment::Device)), (600, Event::Charger(true)), (700, Event::Time(Daytime::Night)), (900, Event::Moment(Moment::Back)),
+                (2500, Event::LowBattery(false)), (2600, Event::Time(Daytime::Any)), (3000, music(false)),
+            ]),
+        ];
+        for soft in [false, true].into_iter().skip(slow() as usize) {
+            let size = if soft { (320, 180) } else { (640, 360) };
+            let (g, b, p) = standing(soft, size);
+            for (name, evs) in &all {
+                let mut e = at_ease(Daytime::Any);
+                assert!(!e.moving() && b.px == g.capture(size, &p, &e.view().desktop).unwrap(), "{name}: before");
+                let (mut evs, mut top, mut last) = (evs.iter().peekable(), 0, b.px.clone());
+                for t in (0..40_000).step_by(10) {
+                    while let Some((_, ev)) = evs.next_if(|(at, _)| *at <= t) {
+                        e.on(*ev, t as f64);
+                    }
+                    e.tick(t as f64);
+                    if t % if t < 4000 && !soft { 40 } else { 400 } == 0 && e.moving() && t < 14_000 {
+                        let now = g.capture(size, &p, &e.view().desktop).unwrap();
+                        assert!(soft || difference(&now, &last) < 9.0, "{name}: no jump at {t} ms");
+                        top = top.max(now.iter().zip(&b.px).map(|(a, b)| a.abs_diff(*b)).max().unwrap());
+                        last = now;
+                    }
+                }
+                assert!(top > 5, "{name} can be seen: {top}");
+                assert!(!e.moving(), "{name} comes to rest, and then nothing is drawn");
+                let end = e.view().desktop;
+                assert!(!end.stirred() && end.tone == Look::lock(Daytime::Any).tone, "{name}");
+                assert!(b.px == g.capture(size, &p, &end).unwrap(), "{name}: exactly the picture again, soft: {soft}");
+            }
+        }
+    }
+
+    /// Flashes as the accessibility guidelines count them: there and back by a tenth of full brightness or more, unless
+    /// both are very bright. Above three a second over a quarter of the view can harm. We stay below that by far, at
+    /// full intensity and with music faster than nearly all there is.
+    #[test]
+    fn nothing_ever_flashes() {
+        let size = (256u32, 144u32);
+        let (g, _, p) = standing(false, size);
+        let day = two(size).0;
+        let bright = Paint::pictures(Pics { b: crate::pair::Pic { id: 2, pos: 50 }, ..p.pics.unwrap() });
+        g.enliven(&bright.pics.unwrap(), &day, &travel::scene(&day, &day, &[]).alive).unwrap();
+        let linear = |v: u8| if v < 11 { v as f32 / 3294.6 } else { ((v as f32 / 255.0 + 0.055) / 1.055).powf(2.4) };
+        let seen = |p: &Paint, l: &Look| -> Vec<f32> {
+            let px = g.capture(size, p, l).unwrap();
+            let mut v = vec![0.0; 16 * 9];
+            for (i, c) in px.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (i as u32 % size.0, i as u32 / size.0);
+                v[(y / 16 * 16 + x / 16) as usize] += (0.0722 * linear(c[0]) + 0.7152 * linear(c[1]) + 0.2126 * linear(c[2])) / 256.0;
+            }
+            v
+        };
+        let mut worst = vec![];
+        for (paint, name) in styles().map(|s| (own(s), s.name())).chain([(p, "pictures"), (bright, "light picture")]) {
+            for every in [340u32, 500, 230].into_iter().take(if slow() { 1 } else { 3 }) {
+                let mut e = if paint.pics.is_some() { at_ease(Daytime::Any) } else { settled(Daytime::Any) };
+                e.on(Event::Motion(crate::engine::Motion { speed: 1.0, power: 2.0 }), 0.0);
+                e.on(Event::Music { on: true, flow: true }, 0.0);
+                // The last highest or lowest, and whether it was on its way up.
+                let mut ends = [(0.0f32, false); 16 * 9];
+                let mut turns = vec![vec![]; 16 * 9];
+                for t in (0..5000u32).step_by(10) {
+                    let hit = (-((t % every) as f64) / 60.0).exp();
+                    e.on(Event::Tones([hit, hit, hit]), t as f64);
+                    match t {
+                        1500 => e.on(Event::Charger(true), t as f64),
+                        2500 => e.on(Event::Moment(Moment::Device), t as f64),
+                        3000 => e.on(Event::Charger(false), t as f64),
+                        _ => {}
+                    }
+                    if t % 30 != 0 {
+                        continue;
+                    }
+                    for (k, v) in seen(&paint, &e.view().desktop).into_iter().enumerate() {
+                        let (end, up) = &mut ends[k];
+                        if t == 0 {
+                            *end = v;
+                        }
+                        let back = if *up { *end - v } else { v - *end };
+                        if back >= 0.1 && v.min(*end) < 0.8 {
+                            (*end, *up) = (v, !*up);
+                            turns[k].push(t);
+                        } else {
+                            *end = if *up { end.max(v) } else { end.min(v) };
+                        }
+                    }
+                }
+                // There and back is two turns. More than two flashes a second is already too much for us.
+                let bad = turns.iter().filter(|v| v.iter().enumerate().any(|(i, t)| v.get(i + 5).is_some_and(|u| u - t <= 1000))).count();
+                println!("{name:<9} every {every} ms: {bad} of 144 places, at most {} turns", turns.iter().map(Vec::len).max().unwrap());
+                if bad >= 15 {
+                    worst.push(format!("{name}, a beat every {every} ms: {bad} of 144 places"));
+                }
+            }
+        }
+        assert!(worst.is_empty(), "flashes: {worst:#?}");
+    }
+
+    /// Every reaction next to the picture at rest, one row per style: `cargo test --profile quick reaction_sheet -- --ignored`.
+    #[test]
+    #[ignore = "writes a picture"]
+    fn reaction_sheet() {
+        let g = gfx();
+        let size = (288u32, 162u32);
+        let mut rows = vec![];
+        for s in styles() {
+            let mut row = vec![settled(Daytime::Day).view().desktop];
+            let mut shots = |evs: &[Event], at: &[u32]| {
+                let mut e = settled(Daytime::Day);
+                evs.iter().for_each(|ev| e.on(*ev, 0.0));
+                let mut t = 0;
+                for ms in at {
+                    run(&mut e, t, *ms);
+                    t = *ms;
+                    row.push(e.view().desktop);
+                }
+            };
+            let mut e = settled(Daytime::Day);
+            e.on(Event::Music { on: true, flow: true }, 0.0);
+            dance(&mut e, 0, 2050);
+            let up = e.view().desktop;
+            shots(&[Event::Charger(true)], &[450, 800, 1300]);
+            shots(&[Event::Charger(false)], &[450, 800, 1300]);
+            shots(&[Event::LowBattery(true)], &[9000]);
+            shots(&[Event::Time(Daytime::Night)], &[9000]);
+            shots(&[Event::Moment(Moment::Song)], &[700]);
+            shots(&[Event::Moment(Moment::Device)], &[800]);
+            shots(&[Event::Moment(Moment::Back)], &[500]);
+            row.insert(1, up);
+            rows.push(row.iter().map(|l| g.capture(size, &own(s), l).unwrap()).collect::<Vec<_>>());
+        }
+        save_grid(&std::env::var("SHEET").unwrap_or("out/react/styles.png".into()), size, &rows);
+    }
+
+    /// The desktop with two beats a second going on, up to `ms`.
+    fn dance(e: &mut Engine, from: u32, to: u32) {
+        for t in (from..=to).step_by(10) {
+            let hit = |every: u32, tau: f64| (-((t % every) as f64) / tau).exp();
+            e.on(Event::Tones([hit(500, 110.0), 0.3 + 0.5 * hit(1000, 400.0), 0.9 * hit(250, 50.0)]), t as f64);
+        }
+    }
+
+    fn at_ease(time: Daytime) -> Engine {
+        let mut e = settled(time);
+        e.on(Event::Pictures(true), 0.0);
+        e
+    }
+
+    /// The user's pictures with every reaction, one sheet per pair: `PAIRS=name|a|b;..`, `SHEETS=dir`, `SIZE=w`.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn alive_sheets() {
+        let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
+        let g = gfx();
+        let w: u32 = env("SIZE", "480").parse().unwrap();
+        let size = (w, w * 9 / 16);
+        for pair in env("PAIRS", "moon|design/moon-earth/lock.jpg|design/moon-earth/desktop.jpg").split(';') {
+            let v: Vec<&str> = pair.split('|').collect();
+            let big = (1920, 1080);
+            let b = crate::pair::load(std::path::Path::new(v[2]), big, (0.5, 0.5)).unwrap();
+            let a = *travel::scene(&b, &b, &[]).alive;
+            println!("{}: light {:.2?}, mean {:.3}, things {:.2?}", v[0], a.light, a.mean, a.things);
+            g.keep(&[]);
+            let paint = pictures(Turn::Melt);
+            g.enliven(&paint.pics.unwrap(), &b, &a).unwrap();
+            let shot = |e: &Engine| g.capture(size, &paint, &e.view().desktop).unwrap();
+            let mut e = at_ease(Daytime::Any);
+            let rest = shot(&e);
+            e.on(Event::Music { on: true, flow: true }, 0.0);
+            dance(&mut e, 0, 8050);
+            let up = shot(&e);
+            dance(&mut e, 8060, 8460);
+            let down = shot(&e);
+            let diff = up.iter().zip(&rest).map(|(a, b)| (128 + (*a as i32 - *b as i32) * 4).clamp(0, 255) as u8).collect();
+            let mut rows = vec![vec![rest, up, down, diff]];
+            let shots = |ev: Event, at: [u32; 4]| {
+                let (mut e, mut t) = (at_ease(Daytime::Any), 0);
+                e.on(ev, 0.0);
+                at.map(|ms| {
+                    run(&mut e, t, ms);
+                    t = ms;
+                    shot(&e)
+                }).to_vec()
+            };
+            rows.push(shots(Event::Charger(true), [450, 750, 1100, 1700]));
+            rows.push(shots(Event::Charger(false), [450, 750, 1100, 1700]));
+            rows.push(vec![shots(Event::LowBattery(true), [9000; 4]).remove(0), shots(Event::Time(Daytime::Dusk), [9000; 4]).remove(0), shots(Event::Time(Daytime::Night), [9000; 4]).remove(0), shots(Event::Moment(Moment::Back), [520; 4]).remove(0)]);
+            rows.push(shots(Event::Moment(Moment::Device), [350, 650, 950, 1250]));
+            rows.push(shots(Event::Moment(Moment::Song), [300, 750, 1300, 1900]));
+            save_grid(&format!("{}/{}.png", env("SHEETS", "out/react"), v[0]), size, &rows);
+        }
+    }
+
+    /// Pictures of one size in rows, as one file.
+    fn save_grid(to: &str, size: (u32, u32), rows: &[Vec<Vec<u8>>]) {
+        let n = rows.iter().map(Vec::len).max().unwrap();
+        let line = size.0 as usize * 4;
+        let mut px = vec![];
+        for row in rows {
+            for y in 0..size.1 as usize {
+                for i in 0..n {
+                    match row.get(i) {
+                        Some(v) => px.extend_from_slice(&v[y * line..(y + 1) * line]),
+                        None => px.extend(std::iter::repeat_n(0, line)),
+                    }
+                }
+            }
+        }
+        std::fs::create_dir_all(std::path::Path::new(to).parent().unwrap()).unwrap();
+        save_png(std::path::Path::new(to), size.0 * n as u32, size.1 * rows.len() as u32, &px).unwrap();
     }
 
     #[test]

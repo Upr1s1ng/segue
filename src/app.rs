@@ -1,6 +1,6 @@
 //! The host: feeds messages to the engine and makes the screen match its view.
 use crate::budget::{Budget, CHOKED_MS};
-use crate::engine::{Daytime, Engine, Event, Look, View};
+use crate::engine::{Daytime, Engine, Event, Look, Moment, View};
 use crate::gfx::{self, Gfx, Quality};
 use crate::layout::{self, Rect};
 use crate::lockscreen::{self, Outcome};
@@ -43,6 +43,14 @@ const STILL_MS: f64 = 1000.0;
 /// How often to look for new GPU trouble in Windows' log, and how long after an unlock.
 const LOOK_EVERY_MS: f64 = 6.0 * 3_600_000.0;
 const LOOK_AFTER_MS: f64 = 20_000.0;
+const EASY_GAP: f64 = 48.0;
+/// A break is at least this long. Then the screen needs a moment until it really shows something.
+const BREAK_MS: f64 = 60_000.0;
+const WARM_MS: f64 = 1200.0;
+/// After waking up Windows finds all its devices anew. None of them was just connected.
+const FOUND_MS: f64 = 15_000.0;
+/// Something with several parts reports more than once.
+const DEVICE_MS: f64 = 4000.0;
 /// Tests only: stands in for `Gfx::lost`.
 static FAKE_LOST: AtomicBool = AtomicBool::new(false);
 
@@ -116,6 +124,13 @@ pub struct App {
     bad: Option<Pics>,
     meter: Option<Meter>,
     hears_music: bool,
+    /// Tell us about connected devices.
+    plugs: Option<(win::UsbWatch, music::Plugs)>,
+    /// Devices that turn up before this are not news.
+    settled_at: f64,
+    /// When the screen went off, and when to welcome somebody back.
+    off_since: Option<f64>,
+    back_at: Option<f64>,
     music: bool,
     mains: bool,
     percent: u32,
@@ -207,7 +222,7 @@ impl App {
         let lost = unsafe { CreateEventW(None, false, false, None)? };
         let set = settings::get();
         let (mains, percent) = win::power();
-        let time = if set.time { Daytime::at(win::time_of_day().0).0 } else { Daytime::Any };
+        let time = if set.daylight(set.paint().pics.is_some()) { Daytime::at(win::time_of_day().0).0 } else { Daytime::Any };
         let mut a = Self {
             main,
             engine: Engine::new(now, locked, time),
@@ -225,6 +240,10 @@ impl App {
             bad: None,
             meter: None,
             hears_music: false,
+            plugs: None,
+            settled_at: now + FOUND_MS,
+            off_since: None,
+            back_at: None,
             music: false,
             mains,
             percent,
@@ -283,7 +302,9 @@ impl App {
         a.preferences(now);
         // The lock screen may still show last night's frame.
         let shown = Daytime::ALL.into_iter().find(|d| a.set.lock_key.ends_with(d.name()));
-        a.engine.on(Event::LockFrame(shown.unwrap_or(time)), now);
+        a.engine.on(Event::Pictures(a.paint.pics.is_some()), now);
+        a.engine.settle();
+        a.engine.on(Event::LockFrame(shown.unwrap_or(a.lock_time())), now);
         a.apply(now);
         log!("started, pid {}, locked: {locked}, watchdog: {alive}", std::process::id());
         Ok(a)
@@ -361,7 +382,7 @@ impl App {
             Msg::Mains(on) => {
                 if on != self.mains {
                     self.mains = on;
-                    if self.set.charger && self.paint.pics.is_none() {
+                    if self.set.charger {
                         self.engine.on(Event::Charger(on), now);
                     }
                     self.conditions(now);
@@ -390,6 +411,19 @@ impl App {
                 self.music = on;
                 self.budget.forgive();
                 self.update_gentle(now);
+            }
+            Msg::Song => {
+                if self.set.song {
+                    self.engine.on(Event::Moment(Moment::Song), now);
+                }
+            }
+            Msg::Device => {
+                // Each one pushes the time on, so a hub full of them is one piece of news.
+                let news = now >= self.settled_at;
+                self.settled_at = self.settled_at.max(now + DEVICE_MS);
+                if news && self.set.device {
+                    self.engine.on(Event::Moment(Moment::Device), now);
+                }
             }
             Msg::Clock => self.time_at = Some(now),
             Msg::Preferences => self.preferences(now),
@@ -426,6 +460,11 @@ impl App {
                 self.engine.on(Event::Display(on), now);
                 if on {
                     self.awake(now);
+                    if self.off_since.take().is_some_and(|t| now - t >= BREAK_MS) && self.set.back {
+                        self.back_at = Some(now + WARM_MS);
+                    }
+                } else {
+                    self.off_since.get_or_insert(now);
                 }
             }
             Msg::Input => {
@@ -450,6 +489,7 @@ impl App {
     /// Catch up on what was left undone while nobody could look.
     fn awake(&mut self, now: f64) {
         self.finish = true;
+        self.settled_at = self.settled_at.max(now + FOUND_MS);
         self.plan_export(now + EXPORT_AFTER_UNLOCK_MS);
     }
 
@@ -554,12 +594,15 @@ impl App {
                 // The GPU side of a lock image export.
                 if let (Some(g), Some(size)) = (&self.gfx, self.lock_size()) {
                     self.mark.set(true);
-                    let _ = supply(g, &self.paint, &[size]);
+                    let _ = supply(g, &self.paint, &[size], Need { pair: true, alive: false });
                     let _ = g.capture(size, &self.paint, &Look::lock(self.time));
                     self.trimmed = false;
                 }
             }
             16 => self.heavy = !self.heavy, // act as if every frame took too long
+            17 => self.engine.on(Event::Moment(Moment::Song), now),
+            18 => self.engine.on(Event::Moment(Moment::Device), now),
+            19 => self.engine.on(Event::Moment(Moment::Back), now),
             _ => {
                 let s = std::mem::take(&mut self.live);
                 log!("live: {} frames, {} over 25 ms, worst {:.1} ms, moving: {}, {}", s.frames, s.slow, s.worst, self.engine.moving(), s.gpu_text());
@@ -594,6 +637,10 @@ impl App {
         }
         if due(&mut self.time_at, now) {
             self.check_time(now);
+        }
+        if due(&mut self.back_at, now) {
+            // If it was locked, the unlock is the welcome, and the engine keeps quiet.
+            self.engine.on(Event::Moment(Moment::Back), now);
         }
         if due(&mut self.page_at, now) {
             self.next_page(now);
@@ -637,9 +684,14 @@ impl App {
             }
         }
         // Tests bring their own music, whatever is playing on this PC.
-        if self.set.music && !self.hears_music && !self.test {
+        if (self.set.music || self.set.song) && !self.hears_music && !self.test {
             self.hears_music = true;
             music::watch(self.main);
+        }
+        if !self.set.device || self.test {
+            self.plugs = None;
+        } else if self.plugs.is_none() {
+            self.plugs = win::UsbWatch::new(self.main).and_then(|u| Ok((u, music::Plugs::new(self.main)?))).inspect_err(|e| log!("devices: {e}")).ok();
         }
         self.engine.on(Event::Motion(self.set.motion()), now);
         self.leave_lock_screen();
@@ -653,6 +705,7 @@ impl App {
     fn wear(&mut self, paint: Paint, now: f64) {
         log!("style: {}", paint.pics.map_or(paint.style.name().into(), |p| p.text()));
         let was = std::mem::replace(&mut self.paint, paint);
+        self.follow_paint(now);
         // Another lock picture or another way to get to the same desktop picture changes nothing that can be seen now.
         if paint.pics.is_some() && paint.pics.map(|p| p.b) == was.pics.map(|p| p.b) && !self.engine.playing() {
             return;
@@ -660,6 +713,25 @@ impl App {
         self.old = Some(was).filter(|p| p.pics.is_none_or(|p| self.ready(&p)));
         self.engine.on(Event::Restyle, now);
         self.mons.iter_mut().for_each(|m| (m.drawn, m.shown) = (None, None)); // also when there is no fade to do it
+    }
+
+    /// The engine treats the user's pictures differently from a style.
+    fn follow_paint(&mut self, now: f64) {
+        self.engine.on(Event::Pictures(self.paint.pics.is_some()), now);
+        self.time_at = Some(now);
+        self.conditions(now);
+    }
+
+    /// At what time of day the lock picture is drawn. The user's own is always shown as it is.
+    fn lock_time(&self) -> Daytime {
+        if self.paint.pics.is_some() { Daytime::Any } else { self.time }
+    }
+
+    /// Music may keep the desktop moving. Hours of it would be hours of drawing, so on battery, or when the GPU is not to
+    /// be trusted with it, it is a single swell.
+    fn follows(&self) -> bool {
+        let own = self.paint.pics.is_some() && self.set.gentle == Gentle::On && !self.saver;
+        self.mains && (!self.gentle.0 || own)
     }
 
     // ---- The user's own pictures
@@ -740,21 +812,20 @@ impl App {
         self.set.mine && self.set.daily && !self.set.off
     }
 
-    /// Battery and music, as far as the user wants to see them. Their own pictures are left as they are.
+    /// Battery and music, as far as the user wants to see them.
     fn conditions(&mut self, now: f64) {
-        let fluid = self.paint.pics.is_none();
         // A little slack, so a battery hovering at the limit does not flicker.
-        let low = fluid && self.set.battery && !self.mains && self.percent <= LOW_BATTERY + if self.low { 3 } else { 0 };
+        let low = self.set.battery && !self.mains && self.percent <= LOW_BATTERY + if self.low { 3 } else { 0 };
         if low != self.low {
             log!("low battery: {low}");
             self.low = low;
             self.engine.on(Event::LowBattery(low), now);
         }
-        let on = fluid && self.set.music && self.music;
-        // Hours of music would be hours of drawing, so on battery or when gentle it is a single swell.
-        let flow = on && self.mains && !self.gentle.0;
+        let on = self.set.music && self.music;
+        let flow = on && self.follows();
         self.engine.on(Event::Music { on, flow }, now);
-        self.meter = if flow { self.meter.take().or_else(|| Some(Meter::new())) } else { None };
+        let kept = self.meter.take().filter(|m| self.set.tones == m.apart);
+        self.meter = if flow { kept.or_else(|| Some(Meter::new(self.set.tones))) } else { None };
     }
 
     fn check_time(&mut self, now: f64) {
@@ -764,7 +835,7 @@ impl App {
         let (minute, second) = win::time_of_day();
         let (d, left) = Daytime::at(minute);
         self.time_at = Some(now + left as f64 * 60_000.0 - second as f64 * 1000.0 + 500.0);
-        self.set_time(if self.set.time && self.paint.pics.is_none() { d } else { Daytime::Any }, now);
+        self.set_time(if self.set.daylight(self.paint.pics.is_some()) { d } else { Daytime::Any }, now);
         if self.pages() && self.set.pair_day != faults::today() {
             self.page_at.get_or_insert(now + EXPORT_AFTER_UNLOCK_MS);
         }
@@ -831,7 +902,8 @@ impl App {
             self.export_at = Some(now + EXPORT_AFTER_UNLOCK_MS);
             return;
         };
-        let key = frame_key(&self.paint, size, self.time);
+        let time = self.lock_time();
+        let key = frame_key(&self.paint, size, time);
         let base = |k: &str| k.rsplit_once(' ').map(|(a, _)| a.to_string());
         // Someone who sets the picture by hand is not asked to do so again four times a day.
         if key == self.set.lock_key || (self.set.lock_manual && base(&key) == base(&self.set.lock_key)) {
@@ -840,11 +912,11 @@ impl App {
         if let Some(p) = self.paint.pics.filter(|p| !self.ready(p)) {
             return self.make(p); // `made` plans it again
         }
-        match self.stills(&[size], &self.paint.clone(), &Look::lock(self.time)).map(|mut v| v.remove(0)) {
+        match self.stills(&[size], &self.paint.clone(), &Look::lock(time)).map(|mut v| v.remove(0)) {
             Ok(px) => {
                 self.trimmed = false;
                 lockscreen::start(self.main, px, size, !self.set.lock_key.is_empty(), self.set.lock_manual);
-                self.export = Some((key, self.time));
+                self.export = Some((key, time));
             }
             Err(e) => log!("lock screen: cannot export a frame: {e}"),
         }
@@ -1112,7 +1184,7 @@ impl App {
         let draw = !self.engine.dark();
         if draw {
             self.mark.set(true);
-            supply(g, &self.paint, &want.iter().map(|m| (m.rect.w() as u32, m.rect.h() as u32)).collect::<Vec<_>>())?;
+            supply(g, &self.paint, &want.iter().map(|m| (m.rect.w() as u32, m.rect.h() as u32)).collect::<Vec<_>>(), Need::default())?;
             g.start();
         }
         let (scene, still) = (self.engine.view().desktop, self.engine.still());
@@ -1230,6 +1302,7 @@ impl App {
                     log!("pictures: gone ({e}), making them again");
                     self.draw_fails = 0;
                     (self.paint, self.old) = (self.set.fluid(), None);
+                    self.follow_paint(now);
                     self.mons.iter_mut().for_each(|m| (m.drawn, m.shown) = (None, None));
                     self.make(p);
                 } else if self.draw_fails >= DRAW_TRIES {
@@ -1311,8 +1384,10 @@ impl App {
             self.free_at = Some(now + KEEP_OVERLAY_MS);
         }
         let sizes: Vec<_> = self.mons.iter().map(|m| (m.at.rect.w() as u32, m.at.rect.h() as u32)).collect();
+        // What the unlock takes, and what reacting on the desktop takes. At rest neither is there.
+        let need = Need { pair: v.prepare || v.overlay.is_some() || v.desktop.pose < 1.0, alive: v.desktop.pose == 1.0 && v.desktop.stirred() };
         if v.prepare {
-            supply(g, &self.paint, &sizes)?;
+            supply(g, &self.paint, &sizes, need)?;
         }
         if dark {
             return Ok(());
@@ -1322,7 +1397,9 @@ impl App {
             return Ok(());
         }
 
-        let gap = self.budget.gap(v.gap);
+        // Gentle follows music with 20 frames a second. The unlock needs its 30.
+        let easy = self.gentle.0 && !self.engine.playing() && self.engine.listening();
+        let gap = self.budget.gap(if easy { v.gap.max(EASY_GAP) } else { v.gap });
         let calm = v.overlay.is_none();
         if (self.overlay_up && now - self.paced < gap) || (calm && self.engine.moving() && self.live.last.is_some_and(|l| now - l < gap)) {
             return Ok(());
@@ -1346,7 +1423,7 @@ impl App {
             let q = Quality { scale, light: self.gentle.0, exact: !self.overlay_up && l.alpha >= 1.0 };
             for (i, m) in self.mons.iter_mut().enumerate().filter(|(_, m)| plays(&m.at.rect) && m.shown != Some(l)) {
                 if let Some((o, _)) = &m.overlay {
-                    supply(g, &self.paint, &sizes)?;
+                    supply(g, &self.paint, &sizes, need)?;
                     begin(&mut self.mark);
                     g.draw_overlay(o, &self.paint, &l, q);
                     m.shown = Some(l);
@@ -1372,8 +1449,8 @@ impl App {
             if done || (calm && m.covered && m.drawn.is_some() && !self.finish) {
                 continue;
             }
-            supply(g, &self.paint, &sizes)?;
-            if self.old.is_some_and(|p| supply(g, &p, &sizes).is_err()) {
+            supply(g, &self.paint, &sizes, need)?;
+            if self.old.is_some_and(|p| supply(g, &p, &sizes, need).is_err()) {
                 self.old = None; // then without a fade
             }
             begin(&mut self.mark);
@@ -1421,7 +1498,8 @@ impl App {
             self.live.frame(now, gap);
             if self.engine.listening() {
                 if let Some(m) = &mut self.meter {
-                    self.engine.on(Event::Loudness(m.level(now)), now);
+                    let heard = m.level(now);
+                    self.engine.on(heard, now);
                 }
             }
         }
@@ -1459,7 +1537,7 @@ impl App {
             }
             let build = self.rebuild_at.filter(|_| self.can_build());
             let still = self.still_at.map(|(_, t)| t).filter(|_| !self.engine.dark());
-            let next = [build, still, self.look_at, self.time_at, self.page_at.filter(|t| t.is_finite()), self.export_at, self.scan_at, self.free_at, self.guard_at].into_iter().flatten().reduce(f64::min);
+            let next = [build, still, self.look_at, self.time_at, self.back_at, self.page_at.filter(|t| t.is_finite()), self.export_at, self.scan_at, self.free_at, self.guard_at].into_iter().flatten().reduce(f64::min);
             let ms = next.map_or(INFINITE, |t| (t - now_ms()).max(0.0).ceil() as u32);
             MsgWaitForMultipleObjectsEx(Some(&h), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
@@ -1475,12 +1553,26 @@ impl Drop for App {
     }
 }
 
+/// What is about to be drawn: one picture turning into the other, or the second one reacting. With neither it is the
+/// second one as it is, which both can show.
+#[derive(Clone, Copy, Default)]
+struct Need {
+    pair: bool,
+    alive: bool,
+}
+
 /// Have the pictures `paint` needs on the GPU, for each size of screen. Costs nothing if they are there.
-fn supply(g: &Gfx, paint: &Paint, sizes: &[(u32, u32)]) -> Result<()> {
+fn supply(g: &Gfx, paint: &Paint, sizes: &[(u32, u32)], need: Need) -> Result<()> {
     let Some(p) = paint.pics else { return Ok(()) };
-    for s in sizes.iter().filter(|s| !g.has(&p, **s)) {
-        let r = album::read_to_play(&p, *s)?;
-        g.load(&p, &r.a, &r.b, &r.maps)?;
+    for s in sizes {
+        if need.pair && !g.has(&p, *s) {
+            let r = album::read_to_play(&p, *s)?;
+            g.load(&p, &r.a, &r.b, &r.maps)?;
+        }
+        if !g.lively(&p, *s) && (need.alive || !need.pair && !g.has(&p, *s)) {
+            let (b, a) = album::read_alive(&p, *s)?;
+            g.enliven(&p, &b, &a)?;
+        }
     }
     Ok(())
 }

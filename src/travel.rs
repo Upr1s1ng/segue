@@ -1,6 +1,7 @@
 //! Travel: the things in picture A move to where they are in picture B, as if one camera moved through one place.
 //! Worked out once, on the processor: what is in each picture, what lies behind it, and which thing is which.
 //! Then, for every frame, only where each of them is. No GPU here.
+use crate::alive::Alive;
 use crate::blend::{layer, main_thing, Found, Layer};
 use crate::discs::{self, Disc};
 use crate::pair::{Img, Map};
@@ -86,6 +87,8 @@ pub struct Scene {
     /// with the rest: `Maps::with` takes it.
     pub main: [Option<Found>; 2],
     pub layers: Option<Box<[Layer; 2]>>,
+    /// What B needs to react by itself. `Maps::with` takes this too.
+    pub alive: Box<Alive>,
 }
 
 /// From here on Auto may choose it.
@@ -747,7 +750,7 @@ impl Scene {
                 pixels = rest;
             }
         }
-        pixels.is_empty().then_some(Self { a, b, path: Path { cast, camera, far, veil: (night > 0.0).then_some([one, two]), unlike }, trust, found: [fa, fb], ties, marked: marked > 0.0, main: [None; 2], layers: None })
+        pixels.is_empty().then_some(Self { a, b, path: Path { cast, camera, far, veil: (night > 0.0).then_some([one, two]), unlike }, trust, found: [fa, fb], ties, marked: marked > 0.0, main: [None; 2], layers: None, alive: Default::default() })
     }
 }
 
@@ -1093,6 +1096,7 @@ pub fn scene(pa: &Img, pb: &Img, marks: &[[f32; 4]]) -> Scene {
     }
     let ties = pairs.iter().map(|p| [p.0 as u32, p.1 as u32]).collect();
     let (first, layers) = layers([(pa, &a), (pb, &b)]);
+    let alive = Box::new(Alive::new(pb, &b, |cut, things| behind(pb, cut, things)));
     let most = if pairs.is_empty() { f32::INFINITY } else { pairs.iter().map(|p| a.things[p.0].r.max(b.things[p.1].r)).fold(0.0, f32::max) };
     let (keep_a, keep_b): (Vec<usize>, Vec<usize>) = pairs.iter().map(|p| (p.0, p.1)).unzip();
     a.settle(&keep_a, most);
@@ -1151,7 +1155,7 @@ pub fn scene(pa: &Img, pb: &Img, marks: &[[f32; 4]]) -> Scene {
     // The nearest first, as the pictures have it.
     let depth = |k: &Actor| if k.a != NONE { k.a * 2 } else { k.b * 2 + 1 };
     cast.sort_by_key(depth);
-    Scene { a, b, path: Path { cast, ..main }, trust, found, ties, marked: !fixed.is_empty(), main: first, layers }
+    Scene { a, b, path: Path { cast, ..main }, trust, found, ties, marked: !fixed.is_empty(), main: first, layers, alive }
 }
 
 /// The main thing in each picture, and both pictures taken apart there if both have one.

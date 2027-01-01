@@ -70,6 +70,13 @@ pub enum Id {
     Battery,
     Music,
     Time,
+    /// The page with everything Segue reacts to, the reactions only found there, and trying one of them out.
+    React,
+    Tones,
+    Song,
+    Device,
+    Return,
+    Try(usize),
     Lock,
     Startup,
     Games,
@@ -213,6 +220,8 @@ pub struct Model<'a> {
     /// There is something to tie together, and what was found, if the user is at it.
     pub can_tie: bool,
     pub tie: Option<&'a [Dot]>,
+    /// Everything Segue reacts to takes the place of the settings on the right.
+    pub react: bool,
 }
 
 /// The two pictures side by side, over the preview and of the same shape.
@@ -230,9 +239,14 @@ pub fn turn_word(t: Turn) -> &'static str {
     TURNS[t as usize + 1]
 }
 
-/// With the user's own pictures there are no colours to choose and nothing that reacts.
-pub fn headings(mine: bool) -> Vec<(&'static str, f32, f32)> {
-    let mut v = vec![("Presets", 20.0, 500.0), ("When I unlock", 20.0, 648.0), ("Style", SIDE, 4.0), ("General", SIDE, 490.0)];
+/// With the user's own pictures there are no colours to choose.
+pub fn headings(mine: bool, react: bool) -> Vec<(&'static str, f32, f32)> {
+    let mut v = vec![("Presets", 20.0, 500.0), ("When I unlock", 20.0, 648.0)];
+    if react {
+        v.push(("React to", SIDE + 44.0, 10.0));
+        return v;
+    }
+    v.extend([("Style", SIDE, 4.0), ("General", SIDE, 490.0)]);
     v.extend_from_slice(if mine { &[("Pictures", SIDE, 140.0), ("Motion", SIDE, 376.0)] } else { &[("Colours", SIDE, 140.0), ("Motion", SIDE, 238.0), ("React to", SIDE, 364.0)] });
     v
 }
@@ -251,18 +265,42 @@ const fn motion_row(mine: bool) -> f32 {
 pub const NOTE: R = R::new(500.0, 446.0, 288.0, 36.0);
 
 const ROW: f32 = 41.0;
+/// Everything Segue reacts to, in the order of the page about it.
+pub const REACTIONS: [(Id, &str); 8] = [
+    (Id::Charger, "Charger"),
+    (Id::Battery, "Low battery"),
+    (Id::Music, "Music"),
+    (Id::Tones, "Bass and treble apart"),
+    (Id::Time, "Time of day"),
+    (Id::Song, "Next song"),
+    (Id::Device, "New device"),
+    (Id::Return, "Coming back"),
+];
+const LIST: f32 = 48.0;
+const TALL: f32 = 58.0;
+const FORCE: f32 = LIST + 8.0 * TALL + 14.0;
+/// What is said about listening to the sound, at the end of that page.
+pub const LISTENS: R = R::new(SIDE, FORCE + ROW + 12.0, SIDE_W, 76.0);
 /// Cards behind the settings, and the lines that part their rows.
 const UNLOCK: R = R::new(20.0, 676.0, 768.0, 58.0);
 pub const GENTLE: R = R::new(SIDE, 518.0 + 3.0 * ROW, SIDE_W, 58.0);
-pub fn cards(mine: bool) -> Vec<R> {
+pub fn cards(mine: bool, react: bool) -> Vec<R> {
+    if react {
+        return vec![UNLOCK, R::new(SIDE, LIST, SIDE_W, REACTIONS.len() as f32 * TALL), R::new(SIDE, FORCE, SIDE_W, ROW)];
+    }
     let mut v = vec![UNLOCK, R::new(SIDE, 518.0, SIDE_W, 3.0 * ROW + GENTLE.h)];
     v.extend(if mine { vec![R::new(SIDE, 168.0, SIDE_W, 196.0), R::new(SIDE, motion(true), SIDE_W, 2.0 * motion_row(true))] } else { vec![R::new(SIDE, 392.0, SIDE_W, 2.0 * ROW), R::new(SIDE, 168.0, SIDE_W, 54.0), R::new(SIDE, 266.0, SIDE_W, 2.0 * ROW)] });
     v
 }
 
-pub fn lines(mine: bool) -> Vec<R> {
+pub fn lines(mine: bool, react: bool) -> Vec<R> {
     let across = |y| R::new(SIDE, y, SIDE_W, 1.0);
-    let mut v = vec![R::new(UNLOCK.x + UNLOCK.w / 2.0, UNLOCK.y, 1.0, UNLOCK.h), across(motion(mine) + motion_row(mine))];
+    let mut v = vec![R::new(UNLOCK.x + UNLOCK.w / 2.0, UNLOCK.y, 1.0, UNLOCK.h)];
+    if react {
+        v.extend((1..REACTIONS.len()).map(|i| across(LIST + i as f32 * TALL)));
+        return v;
+    }
+    v.push(across(motion(mine) + motion_row(mine)));
     v.extend((1..4).map(|i| across(518.0 + i as f32 * ROW)));
     if !mine {
         v.extend([R::new(SIDE + 50.0, 185.0, 1.0, 20.0), across(392.0 + ROW), R::new(SIDE + SIDE_W / 2.0, 392.0, 1.0, 2.0 * ROW)]);
@@ -297,6 +335,15 @@ pub fn note(id: Id) -> Option<&'static str> {
         Id::Tie => Some("Shows which thing in one picture is which in the other, and lets you change it"),
         Id::Ground(_) => Some("Arrow keys move the pointer, Enter picks the spot. Then do the same in the other picture"),
         Id::Spot(_) => Some("Press, then press the same thing in the other picture"),
+        Id::Charger => Some("Light rises, or sinks when unplugged"),
+        Id::Battery => Some("Calmer and paler while it lasts"),
+        Id::Music => Some("Moves and glows with the beat"),
+        Id::Tones => Some("Listens to the sound, keeps nothing"),
+        Id::Time => Some("Warm at dusk, dimmer at night"),
+        Id::Song => Some("Glides once to the side"),
+        Id::Device => Some("A glint for USB and headphones"),
+        Id::Return => Some("Wakes up after a minute or more"),
+        Id::React => Some("All reactions, each with a switch, and a way to try it"),
         Id::Library => Some("Many more styles and colours to choose from"),
         Id::Heart(_) => Some("Keeps this look among your favourites"),
         Id::Updates => Some("Off: Segue goes online only when you press the button above"),
@@ -385,6 +432,20 @@ pub fn items(m: &Model) -> Vec<Item> {
         add(Id::Daily, R::new(528.0, 493.0, 274.0, 32.0), Kind::Toggle(m.set.daily), "Another saved pair every day", mine && pairs > 1);
     }
 
+    let s = m.set;
+    if m.react {
+        add(Id::Back, R::new(SIDE, 4.0, 32.0, 32.0), Kind::Icon('\u{E72B}'), "Back to settings", true);
+        for (i, (id, n)) in REACTIONS.into_iter().enumerate() {
+            let r = R::new(SIDE, LIST + i as f32 * TALL, SIDE_W - 72.0, TALL);
+            add(id, r, Kind::Toggle(reacts(s, id)), n, id != Id::Tones || s.music);
+            add(Id::Try(i), R::new(r.right(), r.y + 13.0, 58.0, 32.0), text(false), &format!("Try {}", n.to_lowercase()), m.can_play);
+        }
+        add(Id::Power, R::new(SIDE + 88.0, FORCE, 208.0, ROW), Kind::Slider(s.power, *POWER.start(), *POWER.end()), "Intensity", true);
+        if let Some(b) = m.info {
+            v.push(info_item(&INFO, b));
+        }
+        return v;
+    }
     let w = (SIDE_W - 24.0) / 3.0;
     for (i, (id, n, on)) in [(Id::Look, m.look, !mine), (Id::Library, "Library", false), (Id::Mine, "My pictures", mine)].into_iter().enumerate() {
         add(id, R::new(SIDE + i as f32 * (w + 12.0), 34.0, w, 63.0), Kind::Tile { on }, n, true);
@@ -427,10 +488,10 @@ pub fn items(m: &Model) -> Vec<Item> {
     add(Id::Speed, slider(0.0), Kind::Slider(m.set.speed, *SPEED.start(), *SPEED.end()), "Speed", true);
     add(Id::Power, slider(1.0), Kind::Slider(m.set.power, *POWER.start(), *POWER.end()), "Intensity", true);
 
-    let s = m.set;
+    add(Id::React, R::new(SIDE + SIDE_W - 116.0, if mine { 369.0 } else { 356.0 }, 116.0, 28.0), Kind::Button { icon: Some('\u{E945}'), main: false }, "Reactions", true);
     let half = SIDE_W / 2.0;
-    for (i, (id, n, on)) in [(Id::Charger, "Charger", s.charger), (Id::Battery, "Low battery", s.battery), (Id::Music, "Music", s.music), (Id::Time, "Time of day", s.time)].into_iter().enumerate().filter(|_| !mine) {
-        add(id, R::new(SIDE + (i % 2) as f32 * half, 392.0 + (i / 2) as f32 * ROW, half, ROW), Kind::Toggle(on), n, true);
+    for (i, (id, n)) in REACTIONS.into_iter().filter(|r| matches!(r.0, Id::Charger | Id::Battery | Id::Music | Id::Time)).enumerate().filter(|_| !mine) {
+        add(id, R::new(SIDE + (i % 2) as f32 * half, 392.0 + (i / 2) as f32 * ROW, half, ROW), Kind::Toggle(reacts(s, id)), n, true);
     }
     for (i, (id, n, on)) in [(Id::Lock, "Use on the lock screen", s.lock), (Id::Startup, "Start with Windows", m.startup), (Id::Games, "Pause in games", s.games)].into_iter().enumerate() {
         add(id, R::new(SIDE, 518.0 + i as f32 * ROW, SIDE_W, ROW), Kind::Toggle(on), n, true);
@@ -446,6 +507,20 @@ pub fn items(m: &Model) -> Vec<Item> {
         v.push(info_item(&INFO, b));
     }
     v
+}
+
+/// Whether the switch of a reaction is on.
+fn reacts(s: &Settings, id: Id) -> bool {
+    match id {
+        Id::Charger => s.charger,
+        Id::Battery => s.battery,
+        Id::Music => s.music,
+        Id::Tones => s.tones,
+        Id::Time => s.daylight(s.mine),
+        Id::Song => s.song,
+        Id::Device => s.device,
+        _ => s.back,
+    }
 }
 
 /// The button on a message bar.
@@ -589,10 +664,10 @@ mod tests {
         let mut set = Settings::parse("");
         set.colors = Some(Style::Ink.colors());
         let presets = crate::settings::starters();
-        let m = |pick, dialog, naming, info| Model { set: &set, startup: true, presets: &presets, scroll: 0.0, look: "Harbour", naming, pick, dialog, info, can_play: true, safe: false, room: [true; 2], update: false, can_tie: true, tie: None };
+        let m = |pick, dialog, naming, info| Model { set: &set, startup: true, presets: &presets, scroll: 0.0, look: "Harbour", naming, pick, dialog, info, can_play: true, safe: false, room: [true; 2], update: false, can_tie: true, tie: None, react: false };
         let pictures = Settings { mine: true, pair: Pics::parse("1.50 2.50 silk"), ..set.clone() };
-        for set in [&set, &pictures] {
-            let plain = items(&Model { set, ..m(None, None, Some(1), None) });
+        for (set, react) in [(&set, false), (&pictures, false), (&set, true), (&pictures, true)] {
+            let plain = items(&Model { set, react, ..m(None, None, Some(1), None) });
             for (n, a) in plain.iter().enumerate() {
                 assert!(a.r.x >= 0.0 && a.r.y >= 0.0 && a.r.right() <= W && a.r.bottom() <= H, "{a:?} is inside");
                 assert!(!a.name.is_empty());
@@ -602,11 +677,11 @@ mod tests {
                 }
                 assert_eq!(hit(&plain, a.r.x + 2.0, a.r.y + 2.0, None, None), Some(a.id));
             }
-            for r in [NOTE, REMARK] {
+            for r in if react { [NOTE, LISTENS] } else { [NOTE, REMARK] } {
                 assert!(plain.iter().all(|a| !overlap(&a.r, &r)), "{r:?} is free");
             }
-            let card = cards(set.mine);
-            for r in plain.iter().filter(|i| i.r.x >= SIDE - 1.0 && !matches!(i.id, Id::Look | Id::Library | Id::Mine | Id::Restore | Id::About)).map(|i| i.r) {
+            let card = cards(set.mine, react);
+            for r in plain.iter().filter(|i| i.r.x >= SIDE - 1.0 && !matches!(i.id, Id::Look | Id::Library | Id::Mine | Id::Restore | Id::About | Id::React | Id::Back)).map(|i| i.r) {
                 assert!(card.iter().any(|c| r.x >= c.x && r.y >= c.y && r.right() <= c.right() + 0.1 && r.bottom() <= c.bottom() + 0.1), "{r:?} is on a card");
             }
         }

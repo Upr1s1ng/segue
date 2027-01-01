@@ -30,7 +30,10 @@ The log holds times, screen sizes, why an unlock did or did not play, and errors
 
 - **Your lock screen picture and wallpaper**, to give them back.
 - **Open windows**: their size, kind and program, to decide whether to play. Not their content.
-- **Music**: whether something is playing and how loud. Not the title, and no sound is recorded.
+- **Music**: whether something is playing, how loud, and that another song began. Not which one, and no sound is recorded.
+- **The sound this PC plays, only if you switch on "Bass and treble apart"**: each piece is turned into three numbers (low, middle, high) in memory at once and is then gone. Nothing of it is recorded, stored or sent, and the microphone is never used. It is off at first.
+- **New devices**: that a USB device or headphones were connected. Not which one.
+- **The display**: when it went off and on again, to notice that you are back.
 - **Power, battery and the clock**, for the reactions.
 - **Windows' own event log**: only graphics driver failures and sudden restarts.
 - **Keyboard and mouse, only while an animation is on the screen**: any input ends it. Which key it was is not looked at or kept.

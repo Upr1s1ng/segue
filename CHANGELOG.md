@@ -2,6 +2,18 @@
 
 Newest first.
 
+## 0.1.7
+
+- Your own pictures now react, and from within: with music the things in them drift apart and swell a little and bright places glow, plugging in the charger sends light up from below that lights their edges, unplugging lets it sink again, and a low battery makes the picture calmer and paler. With nothing going on, the desktop is exactly your picture and nothing is drawn
+- Three new reactions, each with its own switch: the next song, a USB device or headphones being connected, and coming back after a break
+- Settings has a page with all reactions. One press on Try shows each of them
+- "Bass and treble apart" lets low, middle and high tones move different things. For that Segue has to hear the sound this PC plays, so it is off until you switch it on. Nothing is recorded, stored or sent
+- Time of day can also tint your own pictures gently. This is off until you switch it on
+- Reactions are easier to see in all 12 styles, above all unplugging the charger
+- The light of the beat never rises more than about twice a second, however fast the music is
+- With Intensity at 0 nothing reacts any more, music included
+- Your pictures are prepared again once after this update
+
 ## 0.1.6
 
 - Fixed: opening Segue from the Start menu showed only Settings if Segue itself was not running, so nothing you chose had any effect. Opening Settings now starts it

@@ -123,6 +123,14 @@ pub struct Settings {
     pub battery: bool,
     pub music: bool,
     pub time: bool,
+    /// The same for the user's own pictures. Somebody chose those colours, so it is off until they ask for it.
+    pub time_own: bool,
+    /// Another song, a device connected, back after a break.
+    pub song: bool,
+    pub device: bool,
+    pub back: bool,
+    /// Listen to low, middle and high tones apart. Takes the sound itself and not only its loudness, so it is a choice.
+    pub tones: bool,
     pub speed: u32,
     pub power: u32,
     /// Do nothing while something runs fullscreen.
@@ -295,13 +303,18 @@ impl Settings {
         crate::unlock::Rules { games: self.games, over_apps: self.over_apps, to_desktop: self.to_desktop }
     }
 
+    /// Whether the light follows the time of day on what is shown.
+    pub fn daylight(&self, pictures: bool) -> bool {
+        if pictures { self.time_own } else { self.time }
+    }
+
     pub fn motion(&self) -> Motion {
         Motion { speed: self.speed as f64 / 100.0, power: self.power as f64 / 100.0 }
     }
 
     fn text(&self) -> String {
         format!(
-            "style={}\ncolors={}\nmine={}\npair={}\ndaily={}\npair_day={}\ncharger={}\nbattery={}\nmusic={}\ntime={}\nspeed={}\npower={}\ngames={}\ngentle={}\nover_apps={}\nto_desktop={}\nupdates={}\noff={}\nlock={}\nlock_key={}\nlock_manual={}\n",
+            "style={}\ncolors={}\nmine={}\npair={}\ndaily={}\npair_day={}\ncharger={}\nbattery={}\nmusic={}\ntime={}\ntime_own={}\nsong={}\ndevice={}\nback={}\ntones={}\nspeed={}\npower={}\ngames={}\ngentle={}\nover_apps={}\nto_desktop={}\nupdates={}\noff={}\nlock={}\nlock_key={}\nlock_manual={}\n",
             self.style.name(),
             self.colors.as_ref().map(hex).unwrap_or_default(),
             self.mine,
@@ -312,6 +325,11 @@ impl Settings {
             self.battery,
             self.music,
             self.time,
+            self.time_own,
+            self.song,
+            self.device,
+            self.back,
+            self.tones,
             self.speed,
             self.power,
             self.games,
@@ -341,6 +359,11 @@ impl Settings {
             battery: on("battery", true),
             music: on("music", true),
             time: on("time", true),
+            time_own: on("time_own", false),
+            song: on("song", true),
+            device: on("device", true),
+            back: on("back", true),
+            tones: on("tones", false),
             speed: get("speed").and_then(|v| percent(v, SPEED)).unwrap_or(100),
             power: get("power").and_then(|v| percent(v, POWER)).unwrap_or(100),
             games: on("games", true),
@@ -375,8 +398,9 @@ mod tests {
     fn survives_a_round_trip_and_rubbish() {
         let d = Settings::parse("");
         assert!(d.charger && d.battery && d.music && d.time && d.lock && d.colors.is_none());
+        assert!(d.song && d.device && d.back && !d.tones && !d.time_own, "nothing listens to the sound or changes the user's colours unasked");
         assert!(!d.over_apps && !d.to_desktop && d.gentle == Gentle::Auto);
-        let s = Settings { style: Style::Ink, colors: Some(Style::Blobs.colors()), music: false, speed: 60, power: 200, games: false, gentle: Gentle::On, over_apps: true, to_desktop: true, off: true, lock_key: "a b".into(), lock_manual: true, ..d.clone() };
+        let s = Settings { style: Style::Ink, colors: Some(Style::Blobs.colors()), music: false, time_own: true, song: false, device: false, back: false, tones: true, speed: 60, power: 200, games: false, gentle: Gentle::On, over_apps: true, to_desktop: true, off: true, lock_key: "a b".into(), lock_manual: true, ..d.clone() };
         assert_eq!(Settings::parse(&s.text()), s);
         assert_eq!(Settings::parse("style=nope\ncolors=12 zz\nmusic=maybe\n\n=\nlock"), d);
     }

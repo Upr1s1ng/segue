@@ -12,7 +12,7 @@ float4 ps_style(V i) : SV_Target {
     float light_ = paper();
     float zoom = lerp(1.00, 0.88, pose);
     float2 z = p * zoom + float2(lerp(31.2, 31.8, pose), 14.4) + circle(0.09, 0.6, 0);
-    float swell = 1 + 0.20 * energy + 0.20 * beat;
+    float swell = 1 + 0.20 * energy + 0.42 * beat;
     const float e = 0.01;
     float2 peak = lerp(float2(0.05, 0.10), float2(0.72, 0.20), pose);
     float2 d = p - peak;

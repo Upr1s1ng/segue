@@ -17,6 +17,8 @@ Average over a whole unlock at full quality, middle of three runs. Runs differ b
 
 Your own pictures (0.1.5): 3.3 to 7.0 ms per frame in the busiest quarter of a second of an unlock, depending on the transition, and 2.3 to 3.4 ms with Gentle on. Travel costs the most. The numbers swing with the clock of the graphics chip: the same transition can take half as long again a minute later.
 
+Your own picture reacting on the desktop (0.1.7): 1.4 ms per frame with music, at 30 frames a second or 20 with Gentle on, 2.8 to 3.6 ms with the wave of the charger, and nothing at all when nothing happens.
+
 On battery the same work takes about twice as long. Measured on an earlier build with a sharp picture filling the screen: ribbons 7.6 ms, ink 6.3 ms, blobs 4.4 ms, and 3.3, 2.6 and 2.0 ms with Gentle on. A lightly blurred frame is the most expensive: up to 13.9 ms, or 7.4 ms with Gentle on.
 
 Segue aims for 6 ms. Above that it draws smaller while things move, then drops to 30 frames a second. A picture at rest is always at full size.

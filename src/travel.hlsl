@@ -68,8 +68,8 @@ float3 pure(float3 now, Texture2D pic, float2 p, float3 m, float own, float othe
 float4 ps_travel(V i) : SV_Target {
     float2 wide_ = float2(rest.z, 1), p = i.uv * wide_;
     float m = rest.y;
-    if (m <= 0) return float4(tex.SampleLevel(smp, i.uv, 0).rgb * alpha, alpha);
-    if (m >= 1) return float4(desk.SampleLevel(smp, i.uv, 0).rgb * alpha, alpha);
+    if (m <= 0 && plain()) return float4(tex.SampleLevel(smp, i.uv, 0).rgb * alpha, alpha);
+    if (m >= 1) return float4((plain() ? desk.SampleLevel(smp, i.uv, 0).rgb : sqrt(saturate(toned(lin(desk.SampleLevel(smp, i.uv, 0).rgb))))) * alpha, alpha);
     float px = 1 / res.y;
 
     float3 c = 0;
@@ -119,7 +119,7 @@ float4 ps_travel(V i) : SV_Target {
         float w = lerp(smoothstep(0.15, 0.75, m), smoothstep(0.22, 0.62, m), saturate(veil.w * 60));
         c += left * lerp(soft(tex, back_a, ua, veil.w), soft(desk, back_b, ub, veil.w), w);
     }
-    c = sqrt(saturate(c));
+    c = sqrt(saturate(plain() ? c : toned(c)));
     float g = frac(52.9829189 * frac(dot(floor(i.pos.xy), float2(0.06711056, 0.00583715))));
     return float4((c + (g - 0.5) / 255 * saturate(sqrt(max(energy, 0)) * 20)) * alpha, alpha);
 }

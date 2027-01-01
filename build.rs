@@ -20,6 +20,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/scene.hlsl");
     println!("cargo:rerun-if-changed=src/pictures.hlsl");
     println!("cargo:rerun-if-changed=src/travel.hlsl");
+    println!("cargo:rerun-if-changed=src/alive.hlsl");
     println!("cargo:rerun-if-changed=src/blend.hlsl");
     println!("cargo:rerun-if-changed=assets/segue.ico");
     println!("cargo:rerun-if-changed=build.rs");
@@ -28,6 +29,7 @@ fn main() {
     let pictures = scene.clone() + &read("src/pictures.hlsl");
     let blend = pictures.clone() + &read("src/blend.hlsl");
     let travel = scene.clone() + &read("src/travel.hlsl");
+    let alive = scene.clone() + &read("src/alive.hlsl");
     let of = |name: &str| std::ffi::CString::new(name).unwrap();
     let mut jobs = vec![(&scene, of("vs"), "vs".to_string()), (&scene, of("vs_blobs"), "vs_blobs".into())];
     jobs.extend(["ribbons", "blobs", "ink", "overlay"].map(|n| (&scene, of(&format!("ps_{n}")), n.into())));
@@ -35,6 +37,7 @@ fn main() {
     jobs.extend(["flight", "shape", "glow", "grains", "strokes"].map(|n| (&blend, of(&format!("ps_{n}")), n.into())));
     jobs.push((&blend, of("vs_strokes"), "vs_strokes".into()));
     jobs.push((&travel, of("ps_travel"), "travel".into()));
+    jobs.push((&alive, of("ps_alive"), "alive".into()));
     // Each of the other styles is a file of its own on top of the common part.
     println!("cargo:rerun-if-changed=src/styles");
     let own: Vec<(String, String)> = std::fs::read_dir("src/styles")

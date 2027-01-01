@@ -1334,6 +1334,68 @@ fn music() {
     assert!(dull.is_empty(), "standing still while music plays: {dull:?}");
 }
 
+/// The user's own picture and everything it reacts to, on a made-up monitor of full size. About 75 s.
+#[test]
+#[ignore = "starts Segue on made-up monitors"]
+fn reactions() {
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let own = wallpaper();
+    {
+        Aside::clean("");
+        let set = |more: &str| std::fs::write(log_dir().join("settings.txt"), format!("lock=false\nmine=true\nmusic=true\npair={}\n{more}", pair(1, 2, "silk"))).unwrap();
+        set("time_own=true");
+        put();
+        let s = Aside::go(&[("SEGUE_SCREENS", "-9000,-9000,-7080,-7920")]);
+        expect(0, "built 1920x1080", 9000);
+        ms(9000);
+        let frames = |wait: u64| {
+            s.send(WM_TEST, STATS);
+            ms(50);
+            let at = log().len();
+            ms(wait);
+            s.send(WM_TEST, STATS);
+            let line = expect(at, "live: ", 500);
+            (num(&line, "live: "), line.split("live: ").last().unwrap().to_string())
+        };
+        assert_eq!(frames(2000).0, 0.0, "nothing is drawn at rest");
+        for (n, what) in [(7, "plugged in"), (8, "unplugged"), (17, "next song"), (18, "device"), (19, "back"), (9, "low battery"), (9, "charged again"), (11, "another time of day")] {
+            s.send(WM_TEST, n);
+            ms(100);
+            let (n, line) = frames(3000);
+            println!("  {what}: {line}");
+            assert!(n > 15.0, "{what}");
+        }
+        ms(11_000);
+        assert_eq!(frames(2000).0, 0.0, "and nothing once it is over");
+        s.send(WM_TEST, MUSIC);
+        ms(1500);
+        let (n, line) = frames(4000);
+        println!("  music: {line}");
+        assert!((90.0..135.0).contains(&n), "30 fps: {n}");
+        s.send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize);
+        ms(500);
+        assert_eq!(frames(1500).0, 0.0, "locked");
+        let at = log().len();
+        s.send(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK as usize);
+        println!("  unlocked with music: {}", expect(at, "overlay gone", 6000));
+        ms(500);
+        assert!(frames(2000).0 > 40.0, "music goes on after the unlock");
+        set("gentle=on");
+        s.send(WM_CMD, SETTINGS);
+        ms(1000);
+        let (n, line) = frames(4000);
+        println!("  music, gentle: {line}");
+        assert!((50.0..90.0).contains(&n), "20 fps: {n}");
+        s.send(WM_TEST, MUSIC);
+        ms(9000);
+        let cpu = cpu_ms(s.0.id());
+        assert_eq!(frames(2000).0, 0.0, "the music is over");
+        println!("  at rest: {:.0} ms of processor time in 2 s, {:.1} MB private, {:.1} MB of GPU memory", cpu_ms(s.0.id()) - cpu, memory_mb(s.0.id()).1, gpu_mb(s.0.id()));
+        assert!(!log().contains("failed") && !log().contains("safe mode"), "{}", log());
+    }
+    assert_eq!(wallpaper(), own);
+}
+
 /// The same when something is missing, over the days, and with a GPU in trouble. About 40 s.
 #[test]
 #[ignore = "starts Segue on made-up monitors"]

@@ -1,5 +1,6 @@
 //! The user's own pictures on this PC: copies in our own folder, no bigger than the screens need, and what was worked
 //! out for the pair in use, ready to go to the GPU without decoding or thinking. No GPU here.
+use crate::alive::Alive;
 use crate::blend::{Blend, Why};
 use crate::pair::{self, Img, Maps, Pic, Pics, Turn};
 use crate::palette::save_png;
@@ -16,7 +17,7 @@ const MOST_PIXELS: u64 = 210_000_000;
 /// How far a picture may stick out over the screens on its long side, in screens.
 const LONGEST: u32 = 3;
 /// Goes up when anything in the file changes, and `name` with it.
-const MAGIC: &[u8; 8] = b"SeguePr4";
+const MAGIC: &[u8; 8] = b"SeguePr5";
 
 pub fn dir() -> PathBuf {
     log::dir().join("pictures")
@@ -95,10 +96,10 @@ pub struct Ready {
 }
 
 /// The turn is not in the name: it changes nothing in here. Files of Segue 0.1.2 and before have no number, those of
-/// 0.1.3 a `2`, those of 0.1.4 a `3`. They are never taken for ready, and `tidy` removes them.
+/// 0.1.3 a `2`, those of 0.1.4 a `3`, those up to 0.1.6 a `4`. They are never taken for ready, and `tidy` removes them.
 fn name(p: &Pics) -> String {
     let marks: Vec<String> = p.marks.iter().flatten().map(|m| m.map(|v| v.to_string()).join("_")).collect();
-    format!("ready-4-{}-{}-{}-", marks.join("+"), p.a.text(), p.b.text())
+    format!("ready-5-{}-{}-{}-", marks.join("+"), p.a.text(), p.b.text())
 }
 
 /// The user's marks as x and y in A and in B, 0..1 of what a screen of this size shows. Those outside it are left out.
@@ -144,13 +145,13 @@ fn raw_mut<T: Copy>(v: &mut [T]) -> &mut [u8] {
 fn write(to: &Path, r: &Ready) -> std::io::Result<()> {
     let tmp = to.with_extension(format!("{}.tmp", std::process::id()));
     let m = &r.maps;
-    let blend = m.blend.write();
-    let head = [r.a.w, r.a.h, m.w, m.h, m.alike.to_bits(), m.turn as u32, m.plain as u32, m.scene.is_some() as u32, m.why as u32, blend.len() as u32];
+    let (alive, blend) = (m.alive.write(), m.blend.write());
+    let head = [r.a.w, r.a.h, m.w, m.h, m.alike.to_bits(), m.turn as u32, m.plain as u32, m.scene.is_some() as u32, m.why as u32, blend.len() as u32, alive.len() as u32];
     let write = || {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(MAGIC)?;
         let scene = m.scene.as_ref().map(|s| s.write()).unwrap_or_default();
-        [raw(&head), &r.a.px, &r.b.px, raw(&m.arrive), raw(&m.relief), raw(&m.shift), &blend, &scene].iter().try_for_each(|b| f.write_all(b))
+        [raw(&head), &r.b.px, &alive, &r.a.px, raw(&m.arrive), raw(&m.relief), raw(&m.shift), &blend, &scene].iter().try_for_each(|b| f.write_all(b))
     };
     let done = write().and_then(|_| std::fs::rename(&tmp, to));
     if done.is_err() {
@@ -159,29 +160,45 @@ fn write(to: &Path, r: &Ready) -> std::io::Result<()> {
     done
 }
 
-/// `want`: also read what Travel needs, for a pair with this turn. It is big, and nothing else uses it.
-fn parse(f: &mut std::fs::File, size: (u32, u32), want: Option<Option<Turn>>) -> std::io::Result<Ready> {
-    let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
-    let (mut magic, mut head) = ([0u8; 8], [0u32; 10]);
+fn bad() -> std::io::Error {
+    std::io::ErrorKind::InvalidData.into()
+}
+
+/// The first part of the file, which is all that the desktop needs to react: picture B, taken apart.
+fn desk(f: &mut std::fs::File, size: (u32, u32)) -> std::io::Result<([u32; 11], Img, Alive)> {
+    let (mut magic, mut head) = ([0u8; 8], [0u32; 11]);
     f.read_exact(&mut magic)?;
     f.read_exact(raw_mut(&mut head))?;
-    let [w, h, mw, mh, alike, best, plain, more, why, extra] = head;
+    let (w, h, own) = (head[0], head[1], head[10] as u64);
+    let px = w as u64 * h as u64 * 4;
+    // Checked against the file before anything is set aside for it. Half as big, twice: the cut-outs and the background.
+    if &magic != MAGIC || (w, h) != size || f.metadata()?.len() < 52 + 2 * px + own || own > px / 2 + 256 {
+        return Err(bad());
+    }
+    let mut b = Img { w, h, px: vec![0u8; px as usize] };
+    f.read_exact(&mut b.px)?;
+    let mut v = vec![0u8; own as usize];
+    f.read_exact(&mut v)?;
+    Ok((head, b, Alive::read(&v).ok_or_else(bad)?))
+}
+
+/// `want`: also read what Travel needs, for a pair with this turn. It is big, and nothing else uses it.
+fn parse(f: &mut std::fs::File, size: (u32, u32), want: Option<Option<Turn>>) -> std::io::Result<Ready> {
+    let (head, b, alive) = desk(f, size)?;
+    let [w, h, mw, mh, alike, best, plain, more, why, extra, own] = head;
     let turn = |n: u32| Turn::ALL.get(n as usize).copied().ok_or_else(bad);
     let (px, spots) = (w as u64 * h as u64 * 4, mw as u64 * mh as u64);
     // Checked against the file before anything is set aside for it.
-    if &magic != MAGIC || (w, h) != size || spots == 0 || spots > 1 << 20 || !f32::from_bits(alike).is_finite() {
+    if spots == 0 || spots > 1 << 20 || !f32::from_bits(alike).is_finite() {
         return Err(bad());
     }
-    let (all, plain_part) = (f.metadata()?.len(), 48 + 2 * px + 24 * spots + extra as u64);
+    let (all, plain_part) = (f.metadata()?.len(), 52 + 2 * px + 24 * spots + extra as u64 + own as u64);
     // The cut-outs are at most four channels of both, the backgrounds a quarter of both.
     if extra as u64 > 3 * px + (1 << 20) || all < plain_part || (more == 0) != (all == plain_part) || all > plain_part + 3 * px + (1 << 16) {
         return Err(bad());
     }
-    let mut picture = || {
-        let mut px = vec![0u8; px as usize];
-        f.read_exact(&mut px).map(|_| Img { w, h, px })
-    };
-    let (a, b) = (picture()?, picture()?);
+    let mut a = Img { w, h, px: vec![0u8; px as usize] };
+    f.read_exact(&mut a.px)?;
     let (mut arrive, mut relief, mut shift) = (vec![[0u16; 4]; spots as usize], vec![[0u16; 4]; spots as usize], vec![[0i16; 4]; spots as usize]);
     f.read_exact(raw_mut(&mut arrive))?;
     f.read_exact(raw_mut(&mut relief))?;
@@ -197,7 +214,7 @@ fn parse(f: &mut std::fs::File, size: (u32, u32), want: Option<Option<Turn>>) ->
     } else {
         None
     };
-    Ok(Ready { a, b, maps: Maps { w: mw, h: mh, arrive, relief, shift, alike: f32::from_bits(alike), turn: turn(best)?, plain: turn(plain)?, why: Why::ALL.get(why as usize).copied().ok_or_else(bad)?, traits: Default::default(), lines: Default::default(), blend: Box::new(blend), scene } })
+    Ok(Ready { a, b, maps: Maps { w: mw, h: mh, arrive, relief, shift, alike: f32::from_bits(alike), turn: turn(best)?, plain: turn(plain)?, why: Why::ALL.get(why as usize).copied().ok_or_else(bad)?, traits: Default::default(), lines: Default::default(), blend: Box::new(blend), alive: Box::new(alive), scene } })
 }
 
 /// What was worked out before. A file that makes no sense is thrown away, so it gets worked out again.
@@ -210,9 +227,18 @@ pub fn read_to_play(p: &Pics, size: (u32, u32)) -> Result<Ready> {
     take(p, size, Some(p.turn))
 }
 
+/// Only what the desktop needs to react by itself.
+pub fn read_alive(p: &Pics, size: (u32, u32)) -> Result<(Img, Alive)> {
+    open(p, size, |f| desk(f, size).map(|(_, b, a)| (b, a)))
+}
+
 fn take(p: &Pics, size: (u32, u32), want: Option<Option<Turn>>) -> Result<Ready> {
+    open(p, size, |f| parse(f, size, want))
+}
+
+fn open<T>(p: &Pics, size: (u32, u32), read: impl FnOnce(&mut std::fs::File) -> std::io::Result<T>) -> Result<T> {
     let path = ready_file(p, size);
-    let r = std::fs::File::open(&path).and_then(|mut f| parse(&mut f, size, want));
+    let r = std::fs::File::open(&path).and_then(|mut f| read(&mut f));
     if r.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
         log!("pictures: {} is damaged", path.display());
         let _ = std::fs::remove_file(&path);

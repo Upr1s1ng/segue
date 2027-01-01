@@ -2,6 +2,7 @@
 //! turn into the other along the light and shapes in both. No GPU here.
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use crate::alive::Alive;
 use crate::blend::{self, Blend, Traits, Why};
 use crate::travel::Scene;
 use std::path::Path;
@@ -468,6 +469,8 @@ pub struct Maps {
     pub lines: [blend::Found; 2],
     /// What the transitions from `Turn::Flight` on need.
     pub blend: Box<Blend>,
+    /// What B needs to react by itself.
+    pub alive: Box<Alive>,
     /// The pictures taken apart. None = not looked at.
     pub scene: Option<Box<Scene>>,
 }
@@ -478,6 +481,7 @@ impl Maps {
         let (shapes, fit) = blend::shapes([&self.lines[0], &self.lines[1]], [s.main[0].as_ref(), s.main[1].as_ref()]);
         (self.blend.shapes, self.blend.fit) = (shapes, fit);
         self.blend.layers = s.layers.take();
+        self.alive = std::mem::take(&mut s.alive);
         let t = &mut self.traits;
         (t.lines, t.fit) = (shapes.map(|s| s.kind == blend::Kind::Line), fit);
         (t.trust, t.marked) = (s.trust, s.marked);
@@ -572,7 +576,7 @@ pub fn maps(a: &Img, b: &Img) -> Maps {
         ..Default::default()
     };
     let (turn, plain, why) = suggest(&traits);
-    Maps { w: w as u32, h: h as u32, arrive: pack([&ink, &melt, &silk, &na.blur(w / 24)]), relief: pack([&ra, &rb, &first, &nb.blur(w / 24)]), shift, alike, turn, plain, why, traits, lines, blend, scene: None }
+    Maps { w: w as u32, h: h as u32, arrive: pack([&ink, &melt, &silk, &na.blur(w / 24)]), relief: pack([&ra, &rb, &first, &nb.blur(w / 24)]), shift, alike, turn, plain, why, traits, lines, blend, alive: Default::default(), scene: None }
 }
 
 /// How far the two pictures move against each other, spot by spot, from coarse to fine. Compares the direction of outlines,

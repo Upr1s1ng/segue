@@ -26,7 +26,7 @@ float4 ps_style(V i) : SV_Target {
         float x = p.x + (0.10 + 0.30 * near) * sin(t * 0.17) + pose * 0.9 * near + f * 3.1;
         // On the lock screen the sheets form a valley.
         float valley = lerp(0.30, 0.05, pose) * sq(p.x * 0.75) * near;
-        float y = lerp(0.12, 0.30, pose) + 0.165 * f - valley - ridge(x, f) * (1.1 - 0.35 * near) * (1 + 0.18 * energy + 0.28 * beat);
+        float y = lerp(0.12, 0.30, pose) + 0.165 * f - valley - ridge(x, f) * (1.1 - 0.35 * near) * (1 + 0.18 * energy + 0.45 * beat);
         float e = p.y - y;
         c *= 1 - 0.34 * exp(-max(-e, 0) * 9) * step(e, px);
         float3 sheet = near < 0.5 ? lerp(lerp(col[1].rgb, col[0].rgb, lerp(0.70, 0.35, paper())), col[2].rgb, near * 2) : lerp(col[2].rgb, col[3].rgb, near * 2 - 1);

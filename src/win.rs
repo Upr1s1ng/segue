@@ -36,6 +36,8 @@ pub const WM_LOCKSCREEN: u32 = WM_APP + 4;
 pub const WM_LOOKED: u32 = WM_APP + 5;
 pub const WM_UPDATE: u32 = WM_APP + 7;
 pub const WM_PICTURES: u32 = WM_APP + 6;
+pub const WM_SONG: u32 = WM_APP + 8;
+pub const WM_DEVICE: u32 = WM_APP + 9;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
@@ -68,6 +70,10 @@ pub enum Msg {
     /// The helper that works on the user's pictures is through.
     Pictures { ok: bool },
     Music(bool),
+    /// The player went on to another song.
+    Song,
+    /// A USB device or headphones were connected.
+    Device,
     LockScreen(Outcome),
     /// The clock was set or the time zone changed.
     Clock,
@@ -235,6 +241,9 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         WM_SETTINGCHANGE => push(Msg::Preferences),
         WM_TIMECHANGE => push(Msg::Clock),
         WM_MUSIC => push(Msg::Music(w.0 != 0)),
+        WM_SONG => push(Msg::Song),
+        WM_DEVICE => push(Msg::Device),
+        WM_DEVICECHANGE if w.0 as u32 == DBT_DEVICEARRIVAL => push(Msg::Device),
         WM_LOOKED => push(Msg::Looked),
         WM_UPDATE => push(Msg::Update),
         WM_PICTURES => push(Msg::Pictures { ok: w.0 != 0 }),
@@ -319,6 +328,27 @@ pub fn main_window() -> Result<HWND> {
             RegisterPowerSettingNotification(HANDLE(h.0), what, DEVICE_NOTIFY_WINDOW_HANDLE)?;
         }
         Ok(h)
+    }
+}
+
+/// Tell `h` when a USB device is plugged in, until this is dropped. Which one it is is never looked at.
+pub struct UsbWatch(HDEVNOTIFY);
+
+impl UsbWatch {
+    pub fn new(h: HWND) -> Result<Self> {
+        let f = DEV_BROADCAST_DEVICEINTERFACE_W {
+            dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+            dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+            dbcc_classguid: GUID::from_u128(0xa5dcbf10_6530_11d2_901f_00c04fb951ed), // GUID_DEVINTERFACE_USB_DEVICE
+            ..Default::default()
+        };
+        Ok(Self(unsafe { RegisterDeviceNotificationW(HANDLE(h.0), &f as *const _ as _, DEVICE_NOTIFY_WINDOW_HANDLE)? }))
+    }
+}
+
+impl Drop for UsbWatch {
+    fn drop(&mut self) {
+        let _ = unsafe { UnregisterDeviceNotification(self.0) };
     }
 }
 

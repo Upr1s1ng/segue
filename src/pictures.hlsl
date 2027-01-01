@@ -15,7 +15,7 @@ float push() { return sqrt(max(energy, 0)); }           // speed of the unlock, 
 float3 shine(float3 c, float3 s) { return c + s * saturate(1 - c); }
 
 float4 give(float3 c, float busy, float4 pos) {
-    c = sqrt(saturate(c));
+    c = sqrt(saturate(plain() ? c : toned(c)));
     float n = frac(52.9829189 * frac(dot(floor(pos.xy), float2(0.06711056, 0.00583715))));
     return float4((c + (n - 0.5) / 255 * saturate(busy * 20)) * alpha, alpha);
 }
