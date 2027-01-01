@@ -476,7 +476,8 @@ fn live() {
     ms(5500);
     let at = log().len();
     post(WM_TEST, CRASH);
-    expect(at, "restarting", 3000);
+    // Windows keeps a crashed program until its error report is written: 4.3 s the first time a build crashes.
+    expect(at, "restarting", 10000);
     expect(at, "built", 5000);
 }
 
