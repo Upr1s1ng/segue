@@ -444,7 +444,9 @@ impl Engine {
 
     /// How much of the detail the eye loses to the movement: 0 at rest, 1 in the rush of an unlock.
     pub fn rush(&self) -> f64 {
-        smooth(0.03, 0.25, self.speed())
+        // Near and far that come to rest get all their detail back before they stand still.
+        let sway = self.lean[0].v.hypot(self.lean[1].v);
+        smooth(0.03, 0.25, self.speed()).max(smooth(0.1 * QUICK, QUICK, sway))
     }
 
     pub fn playing(&self) -> bool {
@@ -1616,17 +1618,21 @@ mod tests {
                 watch(&e);
             }
             let left = watch(&e);
+            assert!(strength < 0.5 || e.rush() > 0.9, "{strength}: a smaller picture may help: {}", e.rush());
             assert!(e.moving() && most <= strength as f32 && steps < 0.16, "{strength}: {most} {steps}");
             assert!(left != [0.0; 2]);
             let (mut last, until) = (9.0f32, t + 5000.0);
+            let mut rush = 1.0;
             while e.moving() && t < until {
                 let before = e.view().desktop.lean;
+                rush = e.rush();
                 t += F;
                 e.tick(t);
                 let l = e.view().desktop.lean;
                 last = (l[0] - before[0]).hypot(l[1] - before[1]);
             }
             // 1.0 is less than 3 % of the height, so this is a small part of a pixel on any screen.
+            assert!(rush < 0.05, "{strength}: whole again before it rests: {rush}");
             assert!(!e.moving() && e.view().desktop == e.still() && last < 0.004, "{strength}: the last step is {last}");
         }
     }

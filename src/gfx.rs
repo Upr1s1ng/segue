@@ -2333,6 +2333,13 @@ mod tests {
         let tiny = shot(0.004, 0.0);
         let worst = tiny.iter().zip(&b.px).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
         assert!(difference(&tiny, &b.px) < 0.25 && worst < 24, "{} {worst}", difference(&tiny, &b.px));
+        // When frames cost too much it is drawn smaller, by itself and with music: softer, but the same.
+        let l = Look { lean: [0.8, -0.5], ..Look::still(0.0, 1.0, Daytime::Any) };
+        for l in [l, Look { stir: 1.0, glow: 0.6, mid: 0.4, ..l }] {
+            let full = g.capture(size, &p, &l).unwrap();
+            let half = through(&g, size, &p, &l, Quality { scale: 0.5, light: false, exact: false });
+            assert!(half.as_chunks::<4>().0.iter().all(|c| c[3] == 255) && difference(&full, &half) < 1.5, "{}", difference(&full, &half));
+        }
         let line = size.0 as usize * 4;
         let blue = b.px.as_chunks::<4>().0.iter().map(|c| c[0]).min().unwrap();
         for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7, 0.7), (-0.7, 0.7)] {

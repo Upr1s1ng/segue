@@ -484,8 +484,9 @@ fn live() {
 /// Megabytes of GPU memory Windows counts for this process.
 fn gpu_mb(p: u32) -> f64 {
     let c = format!("(Get-Counter '\\GPU Process Memory(pid_{p}_*)\\Total Committed').CounterSamples | measure CookedValue -Sum | % Sum");
-    let out = Command::new("powershell").args(["-NoProfile", "-c", &c]).output().unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().replace(',', ".").parse::<f64>().unwrap() / 1048576.0
+    let ask = || String::from_utf8_lossy(&Command::new("powershell").args(["-NoProfile", "-c", &c]).output().unwrap().stdout).trim().replace(',', ".").parse::<f64>().ok();
+    // Now and then Windows has no answer. NaN fails every check that needs one.
+    ask().or_else(ask).unwrap_or(f64::NAN) / 1048576.0
 }
 
 fn count(from: usize, what: &str) -> usize {
@@ -1414,16 +1415,19 @@ fn reactions() {
     assert_eq!(wallpaper(), own);
 }
 
-/// Segue on two made-up screens of different size, for what the mouse does.
+/// Segue on made-up screens, for what the mouse does.
 struct Deep(Aside);
 
+const ONE: (&str, &str) = ("-9000,-9000,-7080,-7920", "built 1920x1080");
+const TWO: (&str, &str) = ("-9000,-9000,-7080,-7920;-12000,-9000,-9440,-7560", "built 1920x1080 + 2560x1440");
+
 impl Deep {
-    fn go(settings: &str) -> Self {
+    fn go(settings: &str, (screens, built): (&str, &str)) -> Self {
         Aside::clean("");
         Self::set(settings);
         put();
-        let s = Aside::go(&[("SEGUE_SCREENS", "-9000,-9000,-7080,-7920;-12000,-9000,-9440,-7560")]);
-        expect(0, "built 1920x1080 + 2560x1440", 12_000);
+        let s = Aside::go(&[("SEGUE_SCREENS", screens)]);
+        expect(0, built, 12_000);
         ms(9000);
         Self(s)
     }
@@ -1442,6 +1446,20 @@ impl Deep {
         (num(&line, "live: "), line.split("live: ").last().unwrap().to_string())
     }
 
+    /// Still, then some seconds of the mouse over the desktop, then still again.
+    fn leans(&self, seconds: usize) {
+        assert_eq!(self.used("depth on, mouse still", 2000).1, 0.0);
+        for n in 0..seconds {
+            self.0.send(WM_TEST, OVER);
+            let line = self.frames(1000);
+            println!("  mouse over the desktop, {n}: {}", line.1);
+            assert!(line.0 > 20.0, "{n}: {}", line.0);
+        }
+        ms(5000);
+        assert_eq!(self.frames(1000).0, 0.0, "it comes to rest");
+        assert!(!log().contains("failed") && !log().contains("safe mode") && !log().contains("Some(Budget)"), "{}", log());
+    }
+
     /// Processor time in ms, and frames.
     fn used(&self, what: &str, wait: u64) -> (f64, f64) {
         let p = self.0.0.id();
@@ -1457,28 +1475,27 @@ const REAL: usize = 21;
 const AWAY: usize = 22;
 const SAVER: usize = 23;
 
-/// Near and far with the mouse. About a minute.
+/// Near and far with the mouse, for long enough to see that the budget copes with two big screens. About 40 s.
 #[test]
 #[ignore = "starts Segue on made-up monitors"]
 fn depth() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let d = Deep::go("mine=true\ndepth=0");
+    let d = Deep::go("mine=true\ndepth=0", TWO);
     d.used("depth off", 2000);
     d.0.send(WM_TEST, OVER);
     assert_eq!(d.frames(1500).0, 0.0, "off is off");
-    for (what, more) in [("pictures", "mine=true\ndepth=60"), ("a style", "mine=false\ndepth=60")] {
-        Deep::set(more);
-        d.0.send(WM_CMD, SETTINGS);
-        ms(if what == "pictures" { 3000 } else { 14_000 });
-        assert_eq!(d.used("depth on, mouse still", 2000).1, 0.0);
-        d.0.send(WM_TEST, OVER);
-        let (n, line) = d.frames(1500);
-        println!("  {what}, mouse over the desktop: {line}");
-        assert!(n > 30.0, "{what}: {n}"); // the budget may have gone to 30 a second for two big screens
-        ms(5000);
-        assert_eq!(d.frames(1000).0, 0.0, "{what}: it comes to rest");
-    }
-    assert!(!log().contains("failed") && !log().contains("safe mode"), "{}", log());
+    Deep::set("mine=true\ndepth=60");
+    d.0.send(WM_CMD, SETTINGS);
+    ms(3000);
+    d.leans(6);
+}
+
+/// The same with a style, on one screen. About 25 s.
+#[test]
+#[ignore = "starts Segue on made-up monitors"]
+fn depth_style() {
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    Deep::go("mine=false\ndepth=60", ONE).leans(3);
 }
 
 /// Where the mouse must not do anything. About a minute.
@@ -1486,7 +1503,7 @@ fn depth() {
 #[ignore = "starts Segue on made-up monitors"]
 fn depth_waits() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let d = Deep::go("mine=true\ndepth=100");
+    let d = Deep::go("mine=true\ndepth=100", TWO);
     d.used("depth on, mouse still", 2000);
     d.0.send(WM_TEST, AWAY);
     ms(200);
