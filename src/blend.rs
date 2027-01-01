@@ -386,7 +386,7 @@ pub fn depth(l: &Layer) -> Map {
     let far = |inside: bool| {
         // From the pixels on the other side, whose own share says where in them the outline runs.
         let mut d = on.each(|v| { let v = if inside { v } else { 1.0 - v }; if v <= 0.5 { v - 0.5 } else { 1e6 } });
-        let near = [(-1i32, 0i32, 1.0f32), (0, -1, 1.0), (-1, -1, 1.4142), (1, -1, 1.4142), (-2, -1, 2.2361), (2, -1, 2.2361), (-1, -2, 2.2361), (1, -2, 2.2361)];
+        let near = [(-1i32, 0i32, 1.0f32), (0, -1, 1.0), (-1, -1, std::f32::consts::SQRT_2), (1, -1, std::f32::consts::SQRT_2), (-2, -1, 2.2361), (2, -1, 2.2361), (-1, -2, 2.2361), (1, -2, 2.2361)];
         for back in [false, true] {
             for n in 0..w * h {
                 let n = if back { w * h - 1 - n } else { n };

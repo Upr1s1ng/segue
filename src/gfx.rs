@@ -167,19 +167,19 @@ fn blend_code(entry: &str) -> &'static [u8] {
 
 /// With `FRESH=1` the tests compile the shaders as they are on disk now, without a build.
 #[cfg(test)]
-fn turn_code(t: Turn) -> Vec<u8> {
+fn turn_code(t: Turn) -> &'static [u8] {
     let more: &[&str] = match t {
         Turn::Travel => &["travel"],
         t if t as usize > Turn::Travel as usize => &["pictures", "blend"],
         _ => &["pictures"],
     };
-    tests::fresh(more, &format!("ps_{}", t.name())).unwrap_or_else(|| TURNS[t as usize].to_vec())
+    tests::fresh(more, &format!("ps_{}", t.name())).map_or(TURNS[t as usize], |v| v.leak())
 }
 
 #[cfg(test)]
-fn blend_code(entry: &str) -> Vec<u8> {
-    let built: &[u8] = if entry == "vs_strokes" { include_bytes!(concat!(env!("OUT_DIR"), "/vs_strokes.cso")) } else { include_bytes!(concat!(env!("OUT_DIR"), "/strokes.cso")) };
-    tests::fresh(&["pictures", "blend"], entry).unwrap_or_else(|| built.to_vec())
+fn blend_code(entry: &str) -> &'static [u8] {
+    let built: &'static [u8] = if entry == "vs_strokes" { include_bytes!(concat!(env!("OUT_DIR"), "/vs_strokes.cso")) } else { include_bytes!(concat!(env!("OUT_DIR"), "/strokes.cso")) };
+    tests::fresh(&["pictures", "blend"], entry).map_or(built, |v| v.leak())
 }
 
 /// A window's swap chain. Dropping it detaches it from the window.
@@ -439,8 +439,8 @@ impl Gfx {
                 if turn == Turn::Grains {
                     rest[8] = Some(self.fixed(blend.grid[0], blend.grid[1], DXGI_FORMAT_R16G16B16A16_UNORM, &[bytes(&blend.moves)])?);
                     let mut vs = None;
-                    unsafe { self.dev.CreateVertexShader(&blend_code("vs_strokes"), None, Some(&mut vs))? };
-                    strokes = Some((Program { ps: self.pixel(&blend_code("ps_strokes"))?, vs }, blend.grid[0] * blend.grid[1]));
+                    unsafe { self.dev.CreateVertexShader(blend_code("vs_strokes"), None, Some(&mut vs))? };
+                    strokes = Some((Program { ps: self.pixel(blend_code("ps_strokes"))?, vs }, blend.grid[0] * blend.grid[1]));
                 }
                 Stage::Blend(Box::new(Blend { moves: vec![], layers: None, ..Blend::clone(blend) }))
             }
@@ -456,7 +456,7 @@ impl Gfx {
             Stage::Blend(b) => Stage::Blend(Box::new(Blend { near: layered, ..*b })),
             s => s,
         };
-        all.push(Pair { pics: *pics, size: (a.w, a.h), turn, a: self.picture(a)?, rest, stage, ps: self.pixel(&turn_code(turn))?, strokes });
+        all.push(Pair { pics: *pics, size: (a.w, a.h), turn, a: self.picture(a)?, rest, stage, ps: self.pixel(turn_code(turn))?, strokes });
         Ok(())
     }
 
@@ -787,7 +787,7 @@ impl Gfx {
             let c = &self.ctx;
             c.VSSetShader(p.vs.as_ref(), None);
             c.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone()), Some(self.stage.clone())]));
-            c.VSSetShaderResources(10, Some(&[moves.clone()]));
+            c.VSSetShaderResources(10, Some(std::slice::from_ref(moves)));
             c.PSSetShader(&p.ps, None);
             c.OMSetBlendState(&self.blend, None, u32::MAX);
             c.DrawInstanced(6, n, 0, 0);
