@@ -1,6 +1,7 @@
 //! One Direct3D 11 device and the fluid shaders, drawing to any number of surfaces.
 use crate::alive::{self, Alive};
 use crate::blend::{Blend, Kind};
+use crate::depth;
 use crate::engine::Look;
 use crate::log;
 use crate::pair::{Img, Maps, Pics, Turn};
@@ -38,11 +39,24 @@ struct Params {
     /// Share of the source texture that holds the picture.
     part: [f32; 2],
     lod: f32,
-    pad: f32,
+    /// 1 = a picture that reacts writes its depth into alpha.
+    carry: f32,
     /// Light of the beat, middle tones, high tones, how much music stirs a picture.
     sound: [f32; 4],
     /// A glance aside, coming back, a glint and its strength.
     turn: [f32; 4],
+    /// Seen from one side: x and y, -1..1.
+    lean: [f32; 4],
+}
+
+/// What the shader gets that moves near and far against each other.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Lean {
+    /// How far they move apart, what stays where it is, whether the depth is in the picture's alpha.
+    eye: [f32; 4],
+    /// Size of the picture and of its depth.
+    span: [f32; 4],
 }
 
 /// What an overlay pass reads and how. The default is a plain, sharp copy.
@@ -137,10 +151,19 @@ struct Live {
     pics: Pics,
     size: (u32, u32),
     b: ID3D11ShaderResourceView,
-    rest: [Option<ID3D11ShaderResourceView>; 2],
+    /// Its things, what is behind them, how near everything is, what is behind near things, and the picture once more.
+    rest: [Option<ID3D11ShaderResourceView>; 5],
     what: Alive,
+    /// How much of `depth::MOST` it can take. 0 = nothing is known about near and far.
+    room: f32,
     ps: ID3D11PixelShader,
+    lean: ID3D11PixelShader,
+    /// The picture while it reacts, seen from straight ahead. Only when both happen at once.
+    front: RefCell<Option<Front>>,
 }
+
+/// A texture to draw into and read from, and its size.
+type Front = (ID3D11RenderTargetView, ID3D11ShaderResourceView, (u32, u32));
 
 /// What works out where everything is in a frame.
 enum Stage {
@@ -177,15 +200,16 @@ fn turn_code(t: Turn) -> &'static [u8] {
     TURNS[t as usize]
 }
 
+/// What draws the picture while it reacts, and what shows it from one side.
 #[cfg(not(test))]
-fn alive_code() -> &'static [u8] {
-    include_bytes!(concat!(env!("OUT_DIR"), "/alive.cso"))
+fn alive_code() -> [&'static [u8]; 2] {
+    [include_bytes!(concat!(env!("OUT_DIR"), "/alive.cso")), include_bytes!(concat!(env!("OUT_DIR"), "/lean.cso"))]
 }
 
 #[cfg(test)]
-fn alive_code() -> &'static [u8] {
-    let built: &'static [u8] = include_bytes!(concat!(env!("OUT_DIR"), "/alive.cso"));
-    tests::fresh(&["alive"], "ps_alive").map_or(built, |v| v.leak())
+fn alive_code() -> [&'static [u8]; 2] {
+    let built: [&'static [u8]; 2] = [include_bytes!(concat!(env!("OUT_DIR"), "/alive.cso")), include_bytes!(concat!(env!("OUT_DIR"), "/lean.cso"))];
+    [0, 1].map(|n| tests::fresh(&["alive", "lean"], ["ps_alive", "ps_lean"][n]).map_or(built[n], |v| v.leak()))
 }
 
 #[cfg(not(test))]
@@ -446,6 +470,7 @@ impl Gfx {
         let stage = match (turn, scene) {
             (_, Some(s)) => {
                 rest.extend([self.cutout(&s.a)?, self.cutout(&s.b)?, self.picture(&s.a.back)?, self.picture(&s.b.back)?, desk].map(Some));
+                rest.extend(maps()?.map(Some));
                 Stage::Travel(s.path.clone())
             }
             (Turn::Flight | Turn::Shape | Turn::Glow | Turn::Grains, _) => {
@@ -491,12 +516,19 @@ impl Gfx {
 
     /// Hand over what the desktop picture needs to react on screens of this size.
     pub fn enliven(&self, pics: &Pics, b: &Img, a: &Alive) -> Result<()> {
-        let rest = match &a.back {
-            Some(back) => [Some(self.mipped(back.w, back.h, DXGI_FORMAT_R8G8B8A8_UNORM, bytes(&a.cut))?), Some(self.picture(back)?)],
-            None => [None, None],
+        let pic = self.picture(b)?;
+        let (cut, back) = match &a.back {
+            Some(back) => (Some(self.mipped(back.w, back.h, DXGI_FORMAT_R8G8B8A8_UNORM, bytes(&a.cut))?), Some(self.picture(back)?)),
+            None => (None, None),
         };
-        let what = Alive { things: a.things.clone(), loose: a.loose.clone(), cut: vec![], back: None, light: a.light, mean: a.mean };
-        self.alive.borrow_mut().push(Live { pics: *pics, size: (b.w, b.h), b: self.picture(b)?, rest, what, ps: self.pixel(alive_code())? });
+        let (near, behind) = match &a.deep {
+            Some(d) => (self.grey(d.w, d.h, &d.near)?, Some(self.fixed(d.w, d.h, DXGI_FORMAT_B8G8R8A8_UNORM, &[bytes(&d.fill)])?)),
+            None => (self.grey(1, 1, &[128])?, None),
+        };
+        let room = a.deep.as_ref().map_or(0.0, |d| d.room);
+        let what = Alive { things: a.things.clone(), loose: a.loose.clone(), close: a.close.clone(), cut: vec![], back: None, deep: None, light: a.light, mean: a.mean };
+        let [ps, lean] = alive_code();
+        self.alive.borrow_mut().push(Live { pics: *pics, size: (b.w, b.h), rest: [cut, back, Some(near), behind, Some(pic.clone())], b: pic, what, room, ps: self.pixel(ps)?, lean: self.pixel(lean)?, front: RefCell::new(None) });
         Ok(())
     }
 
@@ -526,6 +558,21 @@ impl Gfx {
 
     fn picture(&self, i: &Img) -> Result<ID3D11ShaderResourceView> {
         self.mipped(i.w, i.h, DXGI_FORMAT_B8G8R8A8_UNORM, &i.px)
+    }
+
+    /// One channel, with smaller copies.
+    fn grey(&self, w: u32, h: u32, px: &[u8]) -> Result<ID3D11ShaderResourceView> {
+        let mut levels = vec![px.to_vec()];
+        let (mut w_, mut h_) = (w as usize, h as usize);
+        while w_ > 1 || h_ > 1 {
+            let (nw, nh) = ((w_ / 2).max(1), (h_ / 2).max(1));
+            let big = &levels[levels.len() - 1];
+            let at = |x: usize, y: usize| big[y.min(h_ - 1) * w_ + x.min(w_ - 1)] as u32;
+            let px = (0..nw * nh).map(|n| (n % nw * 2, n / nw * 2)).map(|(x, y)| ((at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1) + 2) / 4) as u8).collect();
+            levels.push(px);
+            (w_, h_) = (nw, nh);
+        }
+        self.fixed(w, h, DXGI_FORMAT_R8_UNORM, &levels.iter().map(|l| l.as_slice()).collect::<Vec<_>>())
     }
 
     /// With smaller copies made on the processor: see `shoot` for why never by the driver.
@@ -843,6 +890,18 @@ impl Gfx {
         }
     }
 
+    /// Where a picture that reacts and is seen from one side is drawn first.
+    fn front(&self, a: &Live, size: (u32, u32)) -> Option<Front> {
+        let mut f = a.front.borrow_mut();
+        if f.as_ref().is_none_or(|f| f.2 != size) {
+            let (t, rtv) = self.texture(size.0, size.1, 1).ok()?;
+            let mut v = None;
+            unsafe { self.dev.CreateShaderResourceView(&t, None, Some(&mut v)).ok()? };
+            *f = Some((rtv, v?, size));
+        }
+        f.clone()
+    }
+
     /// The fluid itself. `old` is a style on its way out and how much of it still shows.
     fn scene(&self, to: &ID3D11RenderTargetView, size: (u32, u32), paint: &Paint, old: Option<(&Paint, f32)>, l: &Look) {
         let one = |p: &Paint, alpha: f32| {
@@ -856,6 +915,7 @@ impl Gfx {
                 tone: l.tone,
                 sound: [l.glow, l.mid, l.high, l.stir],
                 turn: [l.glide, l.wake, l.glint.0, l.glint.1],
+                lean: [l.lean[0], l.lean[1], 0.0, 0.0],
                 alpha,
                 ..Params::default()
             };
@@ -866,13 +926,32 @@ impl Gfx {
             // Where the desktop has arrived, B is by itself.
             let alive = self.alive.borrow();
             if let Some(a) = p.pics.filter(|_| l.pose == 1.0).and_then(|p| alive.iter().filter(|q| q.pics == p).min_by_key(|q| near(q.size))) {
-                let f = travel::Frame::carrying::<alive::Frame>(&a.what.frame(l, a.size));
-                unsafe {
+                let stage = |f: &travel::Frame| unsafe {
                     self.ctx.PSSetShaderResources(2, Some(&a.rest));
-                    self.ctx.UpdateSubresource(&self.stage, 0, None, &f as *const _ as _, 0, 0);
+                    self.ctx.UpdateSubresource(&self.stage, 0, None, f as *const _ as _, 0, 0);
                     self.ctx.PSSetConstantBuffers(1, Some(&[Some(self.stage.clone())]));
+                };
+                let react = travel::Frame::carrying::<alive::Frame>(&a.what.frame(l, a.size));
+                let leans = l.lean != [0.0; 2] && a.room > 0.0;
+                let front = (leans && l.reacts()).then(|| self.front(a, size)).flatten();
+                if !leans || (l.reacts() && front.is_none()) {
+                    stage(&react);
+                    self.pass(to, size, (&self.vs, &a.ps), Some(&a.b), params);
+                } else {
+                    let far = l.lean.map(|v| v * a.room * depth::MOST);
+                    let carried = front.is_some() as i32 as f32;
+                    if let Some((rtv, _, _)) = &front {
+                        stage(&react);
+                        unsafe { self.ctx.OMSetBlendState(None, None, u32::MAX) };
+                        self.pass(rtv, size, (&self.vs, &a.ps), Some(&a.b), Params { alpha: 1.0, carry: 1.0, ..params });
+                        if alpha < 1.0 {
+                            unsafe { self.ctx.OMSetBlendState(&self.blend, None, u32::MAX) };
+                        }
+                    }
+                    let span = if front.is_some() { size } else { a.size };
+                    stage(&travel::Frame::carrying(&Lean { eye: [far[0], far[1], depth::PIVOT, carried], span: [span.0 as f32, span.1 as f32, (a.size.0 / 2) as f32, (a.size.1 / 2) as f32] }));
+                    self.pass(to, size, (&self.vs, &a.lean), Some(front.as_ref().map_or(&a.b, |f| &f.1)), params);
                 }
-                self.pass(to, size, (&self.vs, &a.ps), Some(&a.b), params);
                 unsafe { self.ctx.PSSetShaderResources(2, Some(&[const { None }; SLOTS])) };
                 return;
             }
@@ -2186,6 +2265,163 @@ mod tests {
             rows.push(shots(Event::Moment(Moment::Device), [350, 650, 950, 1250]));
             rows.push(shots(Event::Moment(Moment::Song), [300, 750, 1300, 1900]));
             save_grid(&format!("{}/{}.png", env("SHEETS", "out/react"), v[0]), size, &rows);
+        }
+    }
+
+    /// The user's picture seen from all sides, one sheet each: `PICS=a;b;..`, `SHEETS=dir`. First the picture, how near
+    /// everything is and what lies behind, then from the left, from the right and from above. Full size in `SHEETS/big`.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn lean_sheets() {
+        let dir = std::env::var("SHEETS").unwrap_or("out/depth".into());
+        let g = gfx();
+        for f in std::env::var("PICS").unwrap().split(';') {
+            let path = std::path::Path::new(f);
+            let name = path.file_stem().unwrap().to_str().unwrap().to_string();
+            let b = crate::pair::load(path, (1920, 1080), (0.5, 0.5)).unwrap();
+            let t = std::time::Instant::now();
+            let side = travel::side_of(&b);
+            let (near, by_model) = depth::of([(&b, &side), (&b, &side)]);
+            let t1 = t.elapsed().as_millis();
+            let d = depth::Deep::new(&b, &near[1], by_model);
+            println!("{name}: model {by_model}, {t1} ms and {} ms, room {:.2}", t.elapsed().as_millis() - t1, d.room);
+            let (w, h) = (d.w, d.h);
+            let grey: Vec<u8> = d.near.iter().flat_map(|v| [*v, *v, *v, 255]).collect();
+            let fill: Vec<u8> = d.fill.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+            let a = Alive { deep: Some(d), ..Default::default() };
+            g.keep(&[]);
+            let paint = pictures(Turn::Melt);
+            g.enliven(&paint.pics.unwrap(), &b, &a).unwrap();
+            let full = std::env::var_os("FULL").is_some();
+            let big = (1920, 1080);
+            let shot = |x: f32, y: f32| g.capture(big, &paint, &Look { lean: [x, y], ..Look::still(0.0, 1.0, Daytime::Any) }).unwrap();
+            let small = |v: Vec<u8>| -> Vec<u8> {
+                (0..w * h).flat_map(|n| (0..4).map(|c| { let (x, y) = (n % w * 2, n / w * 2); ([(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|(i, j)| v[(((y + j) * 1920 + x + i) * 4 + c) as usize] as u32).sum::<u32>() / 4) as u8 }).collect::<Vec<_>>()).collect()
+            };
+            let (l, r, u) = (shot(-1.0, 0.0), shot(1.0, 0.0), shot(0.0, 1.0));
+            if full {
+                for (n, v) in [("l", &l), ("r", &r), ("u", &u)] {
+                    save_png(std::path::Path::new(&format!("{dir}/{name}-{n}.png")), 1920, 1080, v).unwrap();
+                }
+            }
+            save_grid(&format!("{dir}/{name}.png"), (w, h), &[vec![small(b.px.clone()), grey, fill], vec![small(l), small(r), small(u)]]);
+        }
+    }
+
+    /// A red post in front of a light sky, and where it is.
+    fn deep_post(size: (u32, u32)) -> (Img, Alive) {
+        let b = post(size, [0.9, 0.25, 0.3], 0.5, 1.0);
+        let (w, h) = ((size.0 / 2) as usize, (size.1 / 2) as usize);
+        let near = crate::pair::Map::new(w, h, |x, y| {
+            let c = &b.px[(y * 2 * size.0 as usize + x * 2) * 4..];
+            (c[2] > c[0]) as i32 as f32
+        });
+        let deep = depth::Deep::new(&b, &near, true);
+        (b, Alive { deep: Some(deep), ..Default::default() })
+    }
+
+    #[test]
+    fn leaning_rests_on_the_picture_itself_and_never_leaves_a_gap() {
+        let g = gfx();
+        let size = (960, 540);
+        let (b, a) = deep_post(size);
+        let p = pictures(Turn::Melt);
+        g.enliven(&p.pics.unwrap(), &b, &a).unwrap();
+        let shot = |x: f32, y: f32| g.capture(size, &p, &Look { lean: [x, y], ..Look::still(0.0, 1.0, Daytime::Any) }).unwrap();
+        assert!(shot(0.0, 0.0) == b.px, "at rest it is the picture, bit for bit");
+        // The smallest step the engine ends with.
+        let tiny = shot(0.004, 0.0);
+        let worst = tiny.iter().zip(&b.px).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(difference(&tiny, &b.px) < 0.25 && worst < 24, "{} {worst}", difference(&tiny, &b.px));
+        let line = size.0 as usize * 4;
+        let blue = b.px.as_chunks::<4>().0.iter().map(|c| c[0]).min().unwrap();
+        for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7, 0.7), (-0.7, 0.7)] {
+            let v = shot(x, y);
+            assert!(difference(&v, &b.px) > 0.3, "{x} {y}: it does move");
+            for (n, (c, was)) in v.as_chunks::<4>().0.iter().zip(b.px.as_chunks::<4>().0).enumerate() {
+                let (i, j) = (n % size.0 as usize, n / size.0 as usize);
+                assert!(c[3] == 255 && c[0] as i32 > blue as i32 - 8, "{x} {y}: nothing at {i} {j}: {c:?}");
+                // Nothing comes in from outside: at the frame it may only slide along it.
+                if (y == 0.0 && (i == 0 || i + 1 == size.0 as usize)) || (x == 0.0 && (j == 0 || j + 1 == size.1 as usize)) {
+                    let (l, r, u, d) = (i.max(1) - 1, (i + 1).min(size.0 as usize - 1), j.max(1) - 1, (j + 1).min(size.1 as usize - 1));
+                    let beside = [(i, j), (l, j), (r, j), (i, u), (i, d)].map(|(x, y)| &b.px[y * line + x * 4..][..4]);
+                    let (lo, hi) = ([0, 1, 2].map(|k| beside.iter().map(|c| c[k]).min().unwrap() as i32), [0, 1, 2].map(|k| beside.iter().map(|c| c[k]).max().unwrap() as i32));
+                    assert!((0..3).all(|k| (lo[k] - 12..=hi[k] + 12).contains(&(c[k] as i32))), "{x} {y}: {i} {j}: {c:?} {was:?}");
+                }
+            }
+            // The post stays as wide as it is: nothing of it is stretched or torn.
+            let red = |px: &[u8], j: usize| px[j * line..][..line].as_chunks::<4>().0.iter().filter(|c| c[2] as i32 > c[0] as i32).count() as i32;
+            for j in [280, 340, 400] {
+                assert!((red(&v, j) - red(&b.px, j)).abs() <= 6, "{x} {y}: {} instead of {} wide at {j}", red(&v, j), red(&b.px, j));
+            }
+        }
+    }
+
+    /// What the desktop costs while the mouse moves near and far, by itself and with music.
+    #[test]
+    #[ignore = "measures, about 3 s"]
+    fn cost_of_lean() {
+        let g = gfx();
+        for size in [(1920, 1080), (3840, 2160)] {
+            let (b, a) = deep_post(size);
+            let p = pictures(Turn::Melt);
+            g.keep(&[]);
+            g.enliven(&p.pics.unwrap(), &b, &a).unwrap();
+            let (_t, desk) = g.texture(size.0, size.1, 1).unwrap();
+            let rest = Look::still(0.0, 1.0, Daytime::Any);
+            let sound = Look { stir: 1.0, glow: 0.8, mid: 0.5, high: 0.5, ..rest };
+            timed(&g, 15, || g.scene(&desk, size, &own(Style::Ink), None, &Look::lock(Daytime::Day)));
+            for (what, l) in [("at rest", rest), ("mouse", Look { lean: [0.7, 0.7], ..rest }), ("music", sound), ("both", Look { lean: [0.7, 0.7], ..sound })] {
+                let (mid, top) = timed(&g, 15, || g.scene(&desk, size, &p, None, &l));
+                println!("{}x{} {what:<8}{mid:5.2} ms, worst {top:5.2}", size.0, size.1);
+            }
+        }
+    }
+
+    /// A picture made of layers, seen from four sides, in `out/depth/layers.png`.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn lean_layers() {
+        let _one = crate::log::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let files = ["layer 1.png", "layer 2.png", "layer 10.png"].map(|n| std::path::PathBuf::from("tests/pictures").join(n));
+        let size = (960, 540);
+        let id = crate::album::import_layers(&files, &[size]).unwrap().id;
+        let pic = crate::pair::Pic { id, pos: 50 };
+        let pics = Pics { a: pic, b: pic, turn: None, marks: Default::default() };
+        let r = crate::album::prepare(&pics, size).unwrap();
+        let g = gfx();
+        g.enliven(&pics, &r.b, &r.maps.alive).unwrap();
+        let shot = |x: f32, y: f32| g.capture(size, &Paint::pictures(pics), &Look { lean: [x, y], ..Look::still(0.0, 1.0, Daytime::Any) }).unwrap();
+        assert!(shot(0.0, 0.0) == r.b.px);
+        save_grid("out/depth/layers.png", size, &[vec![shot(-1.0, 0.0), shot(1.0, 0.0)], vec![shot(0.0, -1.0), shot(0.0, 1.0)]]);
+    }
+
+    /// Every style from the left, at rest and from the right, in `out/depth/styles`.
+    #[test]
+    #[ignore = "writes pictures"]
+    fn lean_styles() {
+        let g = gfx();
+        for s in Style::ALL {
+            let shot = |x: f32| g.capture((960, 540), &Paint::style(s, None), &Look { lean: [x, 0.4 * x], ..Look::still(0.0, 1.0, Daytime::Any) }).unwrap();
+            save_grid(&format!("out/depth/styles/{}.png", s.name()), (960, 540), &[vec![shot(-1.0), shot(1.0)]]);
+        }
+    }
+
+    /// From the side every style looks different, all over and not by more than it should, and without a side it is what it was.
+    #[test]
+    fn styles_have_near_and_far() {
+        let g = gfx();
+        for s in Style::ALL {
+            let p = Paint::style(s, None);
+            for pose in [0.0, 1.0] {
+                let still = Look::still(3.0, pose, Daytime::Any);
+                let shot = |x: f32, y: f32| g.capture((480, 270), &p, &Look { lean: [x, y], ..still }).unwrap();
+                let rest = shot(0.0, 0.0);
+                let far = |v: &[u8]| v.iter().zip(&rest).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / v.len() as f64;
+                let (little, l, r, u) = (far(&shot(0.02, 0.0)), far(&shot(-1.0, 0.0)), far(&shot(1.0, 0.0)), far(&shot(0.0, 1.0)));
+                assert!(little < 0.6 && [l, r, u].iter().all(|v| (0.15..14.0).contains(v)), "{} {pose}: {little:.2} {l:.2} {r:.2} {u:.2}", s.name());
+            }
         }
     }
 

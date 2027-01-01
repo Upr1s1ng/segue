@@ -5,6 +5,8 @@ Texture2D cut_b : register(t3);
 Texture2D back_a : register(t4);    // the pictures without their things, half as big. Alpha = where something was taken out
 Texture2D back_b : register(t5);
 Texture2D desk : register(t6);      // picture B. Picture A is `tex`
+Texture2D arrive : register(t7);    // made in pair.rs: how near A is in the last channel
+Texture2D relief : register(t8);    // the same for B
 
 #define ACTORS 6
 cbuffer T : register(b1) {
@@ -116,6 +118,12 @@ float4 ps_travel(V i) : SV_Target {
     }
     if (left >= 0.003) {
         float2 ua = go(to_a[ACTORS], p) / wide_, ub = go(to_b[ACTORS], p) / wide_;
+        if (dot(veil.rgb, 1) == 0) {
+            // Near ground goes by faster than what is far away. Where a thing was taken out it is not the thing that counts.
+            float na = arrive.SampleLevel(smp, ua, 0).w * (1 - back_a.SampleLevel(smp, ua, 5).a), nb = relief.SampleLevel(smp, ub, 0).w * (1 - back_b.SampleLevel(smp, ub, 5).a);
+            ua += (ua - i.uv) * 0.9 * na;
+            ub += (ub - i.uv) * 0.9 * nb;
+        }
         float w = lerp(smoothstep(0.15, 0.75, m), smoothstep(0.22, 0.62, m), saturate(veil.w * 60));
         c += left * lerp(soft(tex, back_a, ua, veil.w), soft(desk, back_b, ub, veil.w), w);
     }

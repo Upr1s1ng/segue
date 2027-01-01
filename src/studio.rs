@@ -13,8 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::WM_NULL;
 type Size = (u32, u32);
 
 pub enum Job {
-    /// Take copies of these files for these slots.
-    Import(Vec<(usize, PathBuf)>),
+    /// Take copies of these files for these slots. Several for one slot are layers, or else a picture for each slot.
+    Import(Vec<(usize, Vec<PathBuf>)>),
     /// A whole picture, just big enough to cover `Size` whichever part of it is chosen.
     Whole(u64, Size),
     /// Everything for a preview of this size. Also gets the pair ready for the real screens.
@@ -102,9 +102,17 @@ fn run(j: Job) -> Done {
     match j {
         Job::Import(files) => {
             let sizes = album::sizes();
-            Done::Imported(files.into_iter().map(|(i, p)| {
-                let r = album::import(&p, &sizes);
-                (i, p, r)
+            Done::Imported(files.into_iter().flat_map(|(i, mut all)| {
+                if all.len() > 1 && album::are_layers(&all) {
+                    all.sort_by(|a, b| win::by_name(&a.to_string_lossy(), &b.to_string_lossy()));
+                    let r = album::import_layers(&all, &sizes);
+                    return vec![(i, all.remove(0), r)];
+                }
+                let one = all.len() == 1;
+                all.into_iter().take(2).enumerate().map(|(n, p)| {
+                    let r = album::import(&p, &sizes);
+                    (if one { i } else { n }, p, r)
+                }).collect()
             }).collect())
         }
         Job::Whole(id, size) => Done::Whole(id, size, whole(id, size)),

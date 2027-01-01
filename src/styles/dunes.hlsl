@@ -9,6 +9,7 @@ float4 ps_style(V i) : SV_Target {
     float2 p = plane(i.uv, ring);
     float px = 2 / res.y;
     // Seen at a slant: further up is further away.
+    p -= side(saturate(0.64 + 0.36 * p.y) - 0.5);
     float far = 1 / (1.42 + 0.80 * p.y);
     float2 q = float2(p.x * far * 0.95, -far * 2.5) + float2(lerp(0, 0.7, pose) + 0.18 * sin(t * 0.17), 20 + 0.12 * sin(t * 0.17));
     float a = lerp(-0.16, 0.14, pose);

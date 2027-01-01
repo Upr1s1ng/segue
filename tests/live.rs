@@ -1252,7 +1252,7 @@ fn pictures() {
 }
 
 /// The helper that gets pictures ready asks the model in one more process. Also with a model that is missing or broken.
-/// Nothing is shown and no GPU is used. About 10 s.
+/// With `DEPTH_MODEL` (the file) the depth model as well. Nothing is shown and no GPU is used. About 15 s.
 #[test]
 #[ignore = "runs Segue's helper processes"]
 fn model() {
@@ -1272,6 +1272,24 @@ fn model() {
         let r = Command::new(&exe).arg("--pictures").arg(pair(1, 2, "travel")).arg("640x480").env("SEGUE_LOG_DIR", log_dir()).status().unwrap();
         println!("{what}: {} ms\n{}", t.elapsed().as_millis(), log());
         assert!(r.success() && log().contains(says) && log().contains("pictures: ready for 640x480"));
+    }
+    let Some(deep) = std::env::var_os("DEPTH_MODEL") else { return };
+    // Kept under the same name either way, so a model that does not run here is not asked at every lock.
+    for (what, says) in [("good", "the depth model took"), ("broken", "going without the depth model")] {
+        fresh("");
+        put();
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::copy(std::env::var("SEGUE_EXE").unwrap_or(env!("CARGO_BIN_EXE_segue").into()), &exe).unwrap();
+        let to = log_dir().join("depth.onnx");
+        std::fs::copy(&deep, &to).unwrap();
+        if what == "broken" {
+            std::fs::write(&to, vec![0; 27_258_801]).unwrap();
+        }
+        let r = Command::new(&exe).arg("--pictures").arg(pair(1, 2, "travel")).arg("640x480").env("SEGUE_LOG_DIR", log_dir()).status().unwrap();
+        println!("depth, {what}\n{}", log());
+        let there = std::fs::read_dir(log_dir().join("pictures")).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with("ready-6-m-"));
+        let _ = std::fs::remove_file(to);
+        assert!(r.success() && log().contains(says) && there, "{what}");
     }
 }
 
@@ -1394,6 +1412,108 @@ fn reactions() {
         assert!(!log().contains("failed") && !log().contains("safe mode"), "{}", log());
     }
     assert_eq!(wallpaper(), own);
+}
+
+/// Segue on two made-up screens of different size, for what the mouse does.
+struct Deep(Aside);
+
+impl Deep {
+    fn go(settings: &str) -> Self {
+        Aside::clean("");
+        Self::set(settings);
+        put();
+        let s = Aside::go(&[("SEGUE_SCREENS", "-9000,-9000,-7080,-7920;-12000,-9000,-9440,-7560")]);
+        expect(0, "built 1920x1080 + 2560x1440", 12_000);
+        ms(9000);
+        Self(s)
+    }
+
+    fn set(more: &str) {
+        std::fs::write(log_dir().join("settings.txt"), format!("lock=false\npair={}\n{more}", pair(1, 2, "silk"))).unwrap();
+    }
+
+    fn frames(&self, wait: u64) -> (f64, String) {
+        self.0.send(WM_TEST, STATS);
+        ms(50);
+        let at = log().len();
+        ms(wait);
+        self.0.send(WM_TEST, STATS);
+        let line = expect(at, "live: ", 500);
+        (num(&line, "live: "), line.split("live: ").last().unwrap().to_string())
+    }
+
+    /// Processor time in ms, and frames.
+    fn used(&self, what: &str, wait: u64) -> (f64, f64) {
+        let p = self.0.0.id();
+        let (cpu, (n, _)) = (cpu_ms(p), self.frames(wait));
+        let cpu = cpu_ms(p) - cpu;
+        println!("  {what}: {cpu:.0} ms of processor time in {wait} ms, {n} frames, {:.1} MB private, {:.1} MB of GPU memory", memory_mb(p).1, gpu_mb(p));
+        (cpu, n)
+    }
+}
+
+const OVER: usize = 20;
+const REAL: usize = 21;
+const AWAY: usize = 22;
+const SAVER: usize = 23;
+
+/// Near and far with the mouse. About a minute.
+#[test]
+#[ignore = "starts Segue on made-up monitors"]
+fn depth() {
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let d = Deep::go("mine=true\ndepth=0");
+    d.used("depth off", 2000);
+    d.0.send(WM_TEST, OVER);
+    assert_eq!(d.frames(1500).0, 0.0, "off is off");
+    for (what, more) in [("pictures", "mine=true\ndepth=60"), ("a style", "mine=false\ndepth=60")] {
+        Deep::set(more);
+        d.0.send(WM_CMD, SETTINGS);
+        ms(if what == "pictures" { 3000 } else { 14_000 });
+        assert_eq!(d.used("depth on, mouse still", 2000).1, 0.0);
+        d.0.send(WM_TEST, OVER);
+        let (n, line) = d.frames(1500);
+        println!("  {what}, mouse over the desktop: {line}");
+        assert!(n > 30.0, "{what}: {n}"); // the budget may have gone to 30 a second for two big screens
+        ms(5000);
+        assert_eq!(d.frames(1000).0, 0.0, "{what}: it comes to rest");
+    }
+    assert!(!log().contains("failed") && !log().contains("safe mode"), "{}", log());
+}
+
+/// Where the mouse must not do anything. About a minute.
+#[test]
+#[ignore = "starts Segue on made-up monitors"]
+fn depth_waits() {
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let d = Deep::go("mine=true\ndepth=100");
+    d.used("depth on, mouse still", 2000);
+    d.0.send(WM_TEST, AWAY);
+    ms(200);
+    let (cpu, n) = d.used("mouse moves over other windows", 4000);
+    assert!(n == 0.0 && cpu < 40.0, "{cpu} ms");
+    d.0.send(WM_TEST, REAL);
+    ms(1000);
+    d.used("listening to the real mouse", 2000);
+    d.0.send(WM_TEST, REAL);
+    for (what, more) in [("gentle", "gentle=on"), ("battery saver", "gentle=off")] {
+        Deep::set(&format!("mine=true\ndepth=100\n{more}"));
+        d.0.send(WM_CMD, SETTINGS);
+        if what != "gentle" {
+            d.0.send(WM_TEST, SAVER);
+        }
+        ms(6000);
+        d.0.send(WM_TEST, OVER);
+        assert_eq!(d.frames(1500).0, 0.0, "{what}: off");
+    }
+    d.0.send(WM_TEST, SAVER);
+    ms(1000);
+    d.0.send(WM_TEST, OVER);
+    assert!(d.frames(1500).0 > 30.0, "and on again");
+    ms(20_000);
+    let (cpu, n) = d.used("in the end", 2000);
+    assert!(n == 0.0 && cpu < 16.0, "{cpu}");
+    assert!(!log().contains("failed") && !log().contains("mouse: ") && !log().contains("safe mode"), "{}", log());
 }
 
 /// The same when something is missing, over the days, and with a GPU in trouble. About 40 s.

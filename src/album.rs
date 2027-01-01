@@ -2,7 +2,8 @@
 //! out for the pair in use, ready to go to the GPU without decoding or thinking. No GPU here.
 use crate::alive::Alive;
 use crate::blend::{Blend, Why};
-use crate::pair::{self, Img, Maps, Pic, Pics, Turn};
+use crate::depth::{end, Given};
+use crate::pair::{self, Img, Map, Maps, Pic, Pics, Turn};
 use crate::palette::save_png;
 use crate::travel::{self, Scene};
 use crate::{log, settings, win};
@@ -17,7 +18,7 @@ const MOST_PIXELS: u64 = 210_000_000;
 /// How far a picture may stick out over the screens on its long side, in screens.
 const LONGEST: u32 = 3;
 /// Goes up when anything in the file changes, and `name` with it.
-const MAGIC: &[u8; 8] = b"SeguePr5";
+const MAGIC: &[u8; 8] = b"SeguePr6";
 
 pub fn dir() -> PathBuf {
     log::dir().join("pictures")
@@ -58,6 +59,7 @@ pub struct Copied {
     pub id: u64,
     /// Too few pixels to look sharp.
     pub small: bool,
+    pub layers: usize,
 }
 
 /// Take a copy of a picture. The original is not needed after this.
@@ -68,18 +70,87 @@ pub fn import(path: &Path, screens: &[(u32, u32)]) -> Result<Copied> {
     }
     let out = cover(size, screens);
     let i = pair::load(path, out, (0.5, 0.5))?;
+    Ok(Copied { id: keep(&[("", &i)])?, small: growth(size, screens) > 2.0, layers: 1 })
+}
+
+/// Save these under a name made of what is in them. The first one is the picture itself and comes last, so that it is
+/// never there without the others.
+fn keep(all: &[(&str, &Img)]) -> Result<u64> {
     let mut h = std::hash::DefaultHasher::new();
-    h.write_u32(i.w);
-    h.write(&i.px);
+    all.iter().for_each(|(_, i)| {
+        h.write_u32(i.w);
+        h.write(&i.px);
+    });
     let id = h.finish();
-    let to = file(id);
-    if !to.exists() {
+    if !file(id).exists() {
         std::fs::create_dir_all(dir())?;
-        let tmp = to.with_extension(format!("{}.tmp", std::process::id()));
-        save_png(&tmp, i.w, i.h, &i.px)?;
-        std::fs::rename(&tmp, &to)?;
+        for (what, i) in all.iter().rev() {
+            let to = dir().join(format!("{id:016x}{what}.png"));
+            let tmp = to.with_extension(format!("{}.tmp", std::process::id()));
+            save_png(&tmp, i.w, i.h, &i.px)?;
+            std::fs::rename(&tmp, &to)?;
+        }
     }
-    Ok(Copied { id, small: growth(size, screens) > 2.0 })
+    Ok(id)
+}
+
+/// What belongs to a picture made of layers: how near everything is, and the picture without the layer in front.
+const NEAR: &str = "-near";
+const BEHIND: &str = "-behind";
+/// More layers than anybody draws, and each of them takes time.
+const MOST_LAYERS: usize = 16;
+
+/// Several files that lie on top of each other: all but one of them can be seen through.
+pub fn are_layers(files: &[PathBuf]) -> bool {
+    let clear = |f: &PathBuf| pair::layer(f, (96, 96), (0.5, 0.5)).is_ok_and(|i| i.px.as_chunks::<4>().0.iter().any(|p| p[3] < 250));
+    (2..=MOST_LAYERS).contains(&files.len()) && files.iter().filter(|f| !clear(f)).count() <= 1
+}
+
+/// Take a copy of a picture made of layers, from back to front. They are put together once, and where each of them was
+/// is kept beside it.
+pub fn import_layers(files: &[PathBuf], screens: &[(u32, u32)]) -> Result<Copied> {
+    let size = pair::size_of(files.first().ok_or(E_INVALIDARG)?)?;
+    for f in files {
+        if pair::size_of(f)? != size {
+            return Err(Error::new(ERROR_BAD_LENGTH.to_hresult(), "layers of different sizes"));
+        }
+    }
+    if size.0 as u64 * size.1 as u64 > MOST_PIXELS {
+        return Err(Error::new(E_OUTOFMEMORY, "too many pixels"));
+    }
+    let out = cover(size, screens);
+    let mut all = pair::load(&files[0], out, (0.5, 0.5))?;
+    let mut behind = all.clone();
+    let mut near = Img { px: [0, 0, 0, 255].repeat(all.w as usize * all.h as usize), ..all };
+    for (k, f) in files.iter().enumerate().skip(1) {
+        let l = pair::layer(f, out, (0.5, 0.5))?;
+        let n = (k * 255 / (files.len() - 1)) as u8;
+        // The soft edge of something solid belongs to it. Haze does not hide what it lies over.
+        let w = l.w as usize;
+        let solid = end(&Map::new(w, l.h as usize, |x, y| (l.px[(y * w + x) * 4 + 3] > 127) as i32 as f32), (l.h as usize / 180).max(2), f32::max);
+        let spots = all.px.as_chunks_mut::<4>().0.iter_mut().zip(behind.px.as_chunks_mut::<4>().0).zip(near.px.as_chunks_mut::<4>().0);
+        for ((((a, b), d), c), s) in spots.zip(l.px.as_chunks::<4>().0).zip(&solid.v) {
+            let over = |under: [u8; 4]| [0, 1, 2, 3].map(|i| if i == 3 { 255 } else { (c[i] as u32 + (under[i] as u32 * (255 - c[3] as u32) + 127) / 255).min(255) as u8 });
+            if c[3] > 127 || c[3] > 4 && *s > 0.0 {
+                // From here on this is what can be seen, and what was there lies behind it.
+                (*b, d[1], d[0]) = (*a, d[0], n);
+            } else if c[3] > 0 {
+                *b = over(*b);
+            }
+            *a = over(*a);
+        }
+    }
+    Ok(Copied { id: keep(&[("", &all), (NEAR, &near), (BEHIND, &behind)])?, small: growth(size, screens) > 2.0, layers: files.len() })
+}
+
+/// What is known about the depth of this picture, if it came in layers.
+fn given(p: Pic, size: (u32, u32)) -> Option<Given> {
+    let at = p.pos as f32 / 100.0;
+    let read = |what: &str| {
+        let f = dir().join(format!("{:016x}{what}.png", p.id));
+        f.exists().then(|| pair::load(&f, size, (at, at)).ok()).flatten()
+    };
+    Some(Given { near: read(NEAR)?, behind: read(BEHIND)? })
 }
 
 /// A copy of ours, cut for a screen.
@@ -95,11 +166,17 @@ pub struct Ready {
     pub maps: Maps,
 }
 
+/// `m` = the depth model was there, `g` = we guessed. So everything is worked out again once the model arrives.
 /// The turn is not in the name: it changes nothing in here. Files of Segue 0.1.2 and before have no number, those of
-/// 0.1.3 a `2`, those of 0.1.4 a `3`, those up to 0.1.6 a `4`. They are never taken for ready, and `tidy` removes them.
+/// 0.1.3 a `2`, those of 0.1.4 a `3`, those up to 0.1.6 a `4`, those of 0.1.7 a `5`. They are never taken for ready, and `tidy` removes them.
 fn name(p: &Pics) -> String {
+    named(p, crate::depth::have())
+}
+
+fn named(p: &Pics, model: bool) -> String {
     let marks: Vec<String> = p.marks.iter().flatten().map(|m| m.map(|v| v.to_string()).join("_")).collect();
-    format!("ready-5-{}-{}-{}-", marks.join("+"), p.a.text(), p.b.text())
+    let by = if model { 'm' } else { 'g' };
+    format!("ready-6-{by}-{}-{}-{}-", marks.join("+"), p.a.text(), p.b.text())
 }
 
 /// The user's marks as x and y in A and in B, 0..1 of what a screen of this size shows. Those outside it are left out.
@@ -117,7 +194,10 @@ fn spots(p: &Pics, size: (u32, u32)) -> Vec<[f32; 4]> {
 /// Everything the shaders need for two pictures of this size.
 pub fn work_out(p: &Pics, a: &Img, b: &Img) -> Maps {
     let (maps, scene) = std::thread::scope(|s| {
-        let scene = s.spawn(|| travel::scene(a, b, &spots(p, (a.w, a.h))));
+        let scene = s.spawn(|| {
+            let (ga, gb) = (given(p.a, (a.w, a.h)), given(p.b, (b.w, b.h)));
+            travel::scene_of(a, b, &spots(p, (a.w, a.h)), [ga.as_ref(), gb.as_ref()])
+        });
         (pair::maps(a, b), scene.join())
     });
     match scene {
@@ -130,8 +210,19 @@ fn ready_file(p: &Pics, size: (u32, u32)) -> PathBuf {
     dir().join(format!("{}{}x{}.bin", name(p), size.0, size.1))
 }
 
+/// The best there is. Until the model has had a look, what we guessed will do.
+fn found(p: &Pics, size: (u32, u32)) -> PathBuf {
+    let all = [true, false].map(|m| dir().join(format!("{}{}x{}.bin", named(p, m), size.0, size.1)));
+    all.iter().find(|f| f.exists()).unwrap_or(&all[0]).clone()
+}
+
 pub fn is_ready(p: &Pics, sizes: &[(u32, u32)]) -> bool {
-    sizes.iter().all(|s| ready_file(p, *s).exists())
+    sizes.iter().all(|s| found(p, *s).exists())
+}
+
+/// And nothing could be worked out better by now.
+pub fn is_best(p: &Pics, sizes: &[(u32, u32)]) -> bool {
+    sizes.iter().all(|s| found(p, *s).exists() && (!crate::depth::have() || ready_file(p, *s).exists()))
 }
 
 fn raw<T: Copy>(v: &[T]) -> &[u8] {
@@ -171,8 +262,9 @@ fn desk(f: &mut std::fs::File, size: (u32, u32)) -> std::io::Result<([u32; 11], 
     f.read_exact(raw_mut(&mut head))?;
     let (w, h, own) = (head[0], head[1], head[10] as u64);
     let px = w as u64 * h as u64 * 4;
-    // Checked against the file before anything is set aside for it. Half as big, twice: the cut-outs and the background.
-    if &magic != MAGIC || (w, h) != size || f.metadata()?.len() < 52 + 2 * px + own || own > px / 2 + 256 {
+    // Checked against the file before anything is set aside for it. Half as big: the cut-outs, the background, how near
+    // everything is and what lies behind.
+    if &magic != MAGIC || (w, h) != size || f.metadata()?.len() < 52 + 2 * px + own || own > px * 13 / 16 + 256 {
         return Err(bad());
     }
     let mut b = Img { w, h, px: vec![0u8; px as usize] };
@@ -237,7 +329,7 @@ fn take(p: &Pics, size: (u32, u32), want: Option<Option<Turn>>) -> Result<Ready>
 }
 
 fn open<T>(p: &Pics, size: (u32, u32), read: impl FnOnce(&mut std::fs::File) -> std::io::Result<T>) -> Result<T> {
-    let path = ready_file(p, size);
+    let path = found(p, size);
     let r = std::fs::File::open(&path).and_then(|mut f| read(&mut f));
     if r.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
         log!("pictures: {} is damaged", path.display());
@@ -248,8 +340,10 @@ fn open<T>(p: &Pics, size: (u32, u32), read: impl FnOnce(&mut std::fs::File) -> 
 
 /// The same, worked out now if need be.
 pub fn prepare(p: &Pics, size: (u32, u32)) -> Result<Ready> {
-    if let Ok(r) = read(p, size) {
-        return Ok(r);
+    if is_best(p, &[size]) {
+        if let Ok(r) = read(p, size) {
+            return Ok(r);
+        }
     }
     let a = cut(p.a, size)?;
     let b = if p.a == p.b { a.clone() } else { cut(p.b, size)? };
@@ -263,7 +357,8 @@ pub fn prepare(p: &Pics, size: (u32, u32)) -> Result<Ready> {
 /// Only the pair in use is kept ready, and `but`, which is about to be.
 fn clear_ready(but: &Pics) {
     let mut keep = vec![name(but)];
-    keep.extend(settings::get().pair.map(|p| name(&p)));
+    // The one in use may still have to do with what we guessed.
+    keep.extend(settings::get().pair.filter(|p| !p.same_work(but)).into_iter().flat_map(|p| [true, false].map(|m| named(&p, m))));
     each(|n| n.starts_with("ready-") && n.ends_with(".bin") && !keep.iter().any(|k| n.starts_with(k)));
 }
 
@@ -281,10 +376,10 @@ fn each(unwanted: impl Fn(&str) -> bool) {
 /// Throw away copies that neither the settings nor a preset use any more, and whatever a crash left behind.
 pub fn tidy() {
     let used: Vec<Pics> = settings::presets().iter().filter_map(|p| p.pair).chain(settings::get().pair).collect();
-    let pictures: Vec<String> = used.iter().flat_map(|p| [p.a.id, p.b.id]).map(|id| format!("{id:016x}.png")).collect();
-    let ready: Vec<String> = settings::get().pair.iter().map(name).collect();
+    let pictures: Vec<String> = used.iter().flat_map(|p| [p.a.id, p.b.id]).flat_map(|id| ["", NEAR, BEHIND].map(|what| format!("{id:016x}{what}.png"))).collect();
+    let ready: Vec<String> = settings::get().pair.iter().flat_map(|p| [true, false].map(|m| named(p, m))).collect();
     each(|n| {
-        let ours = n.starts_with("ready-") || n.ends_with(".tmp") || (n.len() == 20 && n.ends_with(".png"));
+        let ours = n.starts_with("ready-") || n.ends_with(".tmp") || n.strip_suffix(".png").is_some_and(|n| n.trim_end_matches(NEAR).trim_end_matches(BEHIND).len() == 16);
         ours && !pictures.iter().any(|p| p == n) && !(n.ends_with(".bin") && ready.iter().any(|r| n.starts_with(r)))
     });
 }
@@ -410,6 +505,43 @@ mod tests {
         let p = log::dir().join("bomb.png");
         std::fs::write(&p, png).unwrap();
         assert_eq!(import(&p, &[SCREEN]).unwrap_err().code(), E_OUTOFMEMORY);
+    }
+
+    /// Three layers, given in the wrong order on purpose where the studio sorts them.
+    #[test]
+    fn layers_become_one_picture_that_knows_its_depth() {
+        let _one = alone();
+        let files = ["layer 1.png", "layer 2.png", "layer 10.png"].map(sample);
+        let mut mixed = [&files[2], &files[0], &files[1]].map(Clone::clone).to_vec();
+        mixed.sort_by(|a, b| win::by_name(&a.to_string_lossy(), &b.to_string_lossy()));
+        assert_eq!(mixed, files);
+        assert!(are_layers(&files) && !are_layers(&files[..1]) && !are_layers(&[sample("turned.jpg"), sample("wide-colours.png")]));
+        let size = (480, 270);
+        let c = import_layers(&files, &[size]).unwrap();
+        assert_eq!((c.layers, import_layers(&files, &[size]).unwrap().id), (3, c.id));
+        let (all, g) = (cut(pic(c.id, 50), size).unwrap(), given(pic(c.id, 50), size).unwrap());
+        let at = |i: &Img, x: u32, y: u32| -> [u8; 3] { i.px[((y * i.w + x) * 4) as usize..][..3].try_into().unwrap() };
+        let is = |a: [u8; 3], b: [u8; 3]| (0..3).all(|n| a[n].abs_diff(b[n]) < 14);
+        let (tree, trunk, hill) = ([48, 70, 36], [26, 28, 40], [130, 80, 90]);
+        assert!(is(at(&all, 124, 70), tree) && is(at(&all, 124, 215), trunk) && is(at(&all, 15, 196), hill), "{:?} {:?} {:?}", at(&all, 124, 70), at(&all, 124, 215), at(&all, 15, 196));
+        assert_eq!([(124, 70), (15, 196), (400, 20)].map(|(x, y)| at(&g.near, x, y)[0]), [255, 128, 0].map(|v: u8| if v == 128 { 127 } else { v }));
+        assert!(is(at(&g.behind, 124, 196), hill) && at(&g.near, 124, 196)[1] == 127, "the hill goes on behind the trunk");
+        assert!(!is(at(&g.behind, 124, 70), tree) && at(&g.near, 124, 70)[1] == 0, "and the sky behind the leaves");
+        // All the way to what the shader gets, where nothing is a guess.
+        let p = Pics { a: pic(c.id, 50), b: pic(c.id, 50), turn: None, marks: Default::default() };
+        let r = prepare(&p, size).unwrap();
+        let d = r.maps.alive.deep.as_ref().unwrap();
+        let n = |x: usize, y: usize| y / 2 * d.w as usize + x / 2;
+        assert!((d.room, d.near[n(124, 70)], d.near[n(400, 20)], d.fill[n(124, 196)][3]) == (1.0, 255, 0, 127));
+        // Clearing up knows what belongs together.
+        settings::change(|s| s.pair = Some(p));
+        tidy();
+        assert_eq!(std::fs::read_dir(dir()).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().starts_with(&format!("{:016x}", c.id))).count(), 3);
+        settings::change(|s| s.pair = None);
+        tidy();
+        assert!(!file(c.id).exists() && given(pic(c.id, 50), size).is_none());
+        let odd = import_layers(&[files[0].clone(), sample("clear.png")], &[size]).unwrap_err();
+        assert_eq!(odd.code(), ERROR_BAD_LENGTH.to_hresult());
     }
 
     #[test]

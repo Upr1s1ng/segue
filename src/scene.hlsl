@@ -17,9 +17,10 @@ cbuffer C : register(b0) {
     float taps;     // the rest is for the overlay only: samples of the blur
     float2 part;    // share of the source texture that holds the picture
     float lod;      // mip level to read
-    float pad;
+    float carry;    // 1 = a picture that reacts writes how near it is into alpha, and leaves the light of the day to ps_lean
     float4 sound;   // light of the beat; middle and high tones; how much music stirs a picture
     float4 turn;    // a glance aside; coming back; a glint: how far it is, how strong
+    float4 lean;    // from how far to one side it is seen, -1..1 each way
 };
 Texture2D tex : register(t0);
 Texture2D cells : register(t1);  // random corners of each noise cell, made in gfx.rs
@@ -49,6 +50,9 @@ bool plain() { return tint.r == 1 && tint.g == 1 && tint.b == 1 && sat == 1 && l
 float paper() { return smoothstep(0.10, 0.45, luma(col[0].rgb)); }
 /// The background darkens towards its corners. On a light one the same amount would look like dirt.
 float corner(float v) { return lerp(v, 1 + 0.22 * (v - 1.05), paper()); }
+
+/// Where something has moved to when it is seen from the side. `near`: -0.5 = farthest, 0.5 = nearest.
+float2 side(float near) { return lean.xy * 0.06 * near; }
 
 /// y runs from -1 (top) to 1, x as wide as the screen. The ripple bends whatever is drawn after it.
 /// `ring`: > 0 light of the charger on its way up, < 0 what it leaves behind on its way out.
@@ -88,12 +92,14 @@ float4 ps_ribbons(V i) : SV_Target {
     float ang = lerp(-0.62, -0.30, pose);
     float2 q = float2(p.x * cos(ang) - p.y * sin(ang), p.x * sin(ang) + p.y * cos(ang));
     q.y -= lerp(0.0, 0.34, pose);
+    float2 go = float2(lean.x * cos(ang) - lean.y * sin(ang), lean.x * sin(ang) + lean.y * cos(ang)) * 0.06;
     float swing = 1 + 0.35 * energy + 0.30 * beat;
 
     float3 c = col[0].rgb * corner(1.25 - 0.45 * length(p - float2(0.5, -0.3)));
     for (int k = 0; k < 6; k++) {
         float f = k;
-        float x = q.x * (0.85 + 0.06 * f);
+        float2 by = go * (f / 5 - 0.5);          // the last one lies in front
+        float x = (q.x - by.x) * (0.85 + 0.06 * f);
         float2 s1, c1;
         sincos(float2(x * 1.10 + f * 0.55 + t * 0.21, x * 2.30 - f * 0.90 + t * 0.34), s1, c1);
         float mid = (f - 2.5) * lerp(0.15, 0.20, pose) + swing * (0.26 * s1.x + 0.11 * s1.y);
@@ -101,7 +107,7 @@ float4 ps_ribbons(V i) : SV_Target {
         float th = x * 1.05 + f * 0.62 + t * 0.27 + 0.7 * sin(x * 0.70 + f * 1.7 - t * 0.16);
         float wide = lerp(0.30, 0.36, pose) * (0.75 + 0.25 * sin(f * 2.4 + 1.0));
         float half_w = wide * abs(cos(th)) + 0.004;
-        float dy = q.y - mid;
+        float dy = q.y - by.y - mid;
         float edge = half_w - abs(dy);
         if (edge < -0.65) continue;             // too far away even for the shadow
         float s = clamp(dy / half_w, -1, 1) * sign(cos(th));
@@ -139,8 +145,9 @@ float3 drop(int k) {
     float2 orbit = float2(sin(t * 0.17 + f * 2.40) + 0.45 * sin(t * 0.31 + f * 4.1), cos(t * 0.13 + f * 1.90) + 0.45 * sin(t * 0.29 + f * 5.3));
     float2 lock = orbit * float2(0.50, 0.40);
     float2 desk = float2(0.50, 0.10) + orbit * float2(0.84, 0.56);
-    return float3(lerp(lock, desk, pose) * (1 + 0.10 * energy),
-                  sq((0.16 + 0.15 * frac(f * 0.618 + 0.2)) * lerp(1.12, 1.0, pose) * (1 + 0.14 * beat)));
+    float size = frac(f * 0.618 + 0.2);         // big ones are near
+    return float3(lerp(lock, desk, pose) * (1 + 0.10 * energy) + lean.xy * 0.08 * (size - 0.5),
+                  sq((0.16 + 0.15 * size) * lerp(1.12, 1.0, pose) * (1 + 0.14 * beat)));
 }
 
 Drops vs_blobs(uint id : SV_VertexID) {
@@ -216,13 +223,13 @@ float2 circle(float rate, float r, float ph) { return r * float2(cos(t * rate + 
 float4 ps_ink(V i) : SV_Target {
     float ring;
     float2 p = plane(i.uv, ring);
-    float2 z = p * lerp(0.95, 0.80, pose) + 20;
+    float2 z = (p - side(-0.3)) * lerp(0.95, 0.80, pose) + 20;
     float2 a = float2(fbm(z + circle(0.11, 1.3, 0.0), 3), fbm(z + 5.2 + circle(0.09, 1.3, 2.0), 3));
     float2 b = float2(fbm(z + 2.4 * a + circle(0.13, 1.0, 1.0), 4), fbm(z + 2.4 * a + 8.3 + circle(0.10, 1.1, 4.0), 4));
-    float f = fbm(z * float2(1.15, 0.80) + (2.9 + 0.5 * energy + 0.30 * beat) * b, 5);
+    float f = fbm((z - side(0.5)) * float2(1.15, 0.80) + (2.9 + 0.5 * energy + 0.30 * beat) * b, 5);
 
     // Where the ink is: a falling plume on the lock screen, a cloud on the right on the desktop.
-    float2 w = p + (b - 0.5) * 1.5;
+    float2 w = p - side(0.3) + (b - 0.5) * 1.5;
     float plume = exp(-sq(w.x / (0.42 + 0.30 * (w.y + 1)))) * smoothstep(1.35, 0.1, w.y);
     float cloud = exp(-sq((w.x - 0.95) / 0.95) - sq((w.y + 0.15) / 0.85));
     float body = lerp(plume, cloud, pose);

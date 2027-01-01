@@ -11,6 +11,7 @@ float4 ps_style(V i) : SV_Target {
     float2 id = floor(q);
     float2 m = (id + 0.5) * cell;
     m = float2(m.x * ca + m.y * sa, -m.x * sa + m.y * ca);   // the dot's middle on the screen
+    m -= side(0.9);                                          // the shape floats in front of the grid
     float2 b = m / 0.80;
     float z = sqrt(saturate(1 - dot(b, b)));
     float ball = saturate(0.10 + 0.95 * dot(float3(b, z), normalize(float3(-0.5 + 0.4 * sin(t * 0.2), -0.6, 0.6)))) * step(dot(b, b), 1);

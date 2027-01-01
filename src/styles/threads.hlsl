@@ -17,15 +17,17 @@ float4 ps_style(V i) : SV_Target {
     float2 q = float2(p.x * cos(ang) - p.y * sin(ang), p.x * sin(ang) + p.y * cos(ang));
     q.y -= lerp(0.0, 0.30, pose);
     const float N = 38;
+    float2 go = float2(lean.x * cos(ang) - lean.y * sin(ang), lean.x * sin(ang) + lean.y * cos(ang)) * 0.06;
     for (int k = 0; k < 3; k++) {
         float f = k;
-        float x = q.x + f * 1.9;
+        float2 at = q - go * 0.5 * (f - 1);
+        float x = at.x + f * 1.9;
         float2 s, co;
         sincos(float2(x * 1.15 + t * 0.17 + f, x * 1.9 - t * 0.23 + f * 2), s, co);
         float swing = 1 + 0.3 * energy + 0.30 * beat;
         float mid = (f - 1) * lerp(0.22, 0.34, pose) + swing * 0.24 * s.x;
         float half_h = 0.045 + 0.30 * sq(s.y) * lerp(1, 0.85, pose);
-        float v = (q.y - mid) / half_h;
+        float v = (at.y - mid) / half_h;
         float slope = swing * 0.276 * co.x + v * 0.60 * s.y * 1.9 * co.y;
         float flat_ = 1 / sqrt(1 + slope * slope);
         float edge = (1 - abs(v)) * half_h * flat_ / px + 0.5;

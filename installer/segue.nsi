@@ -225,6 +225,8 @@ Section "Uninstall"
   Delete "$LOCALAPPDATA\${APP}\segue.old.log"
   Delete "$LOCALAPPDATA\${APP}\update.txt"
   Delete "$LOCALAPPDATA\${APP}\Segue-*-Setup.exe"
+  Delete "$LOCALAPPDATA\${APP}\depth.onnx"
+  Delete "$LOCALAPPDATA\${APP}\depth.tmp"
   Delete "$LOCALAPPDATA\${APP}\pictures\ready-*.bin"
   Delete "$LOCALAPPDATA\${APP}\pictures\*.tmp"
   ${GetParameters} $1

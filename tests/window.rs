@@ -227,6 +227,20 @@ fn settings_window() {
         press("Back");
         wait_for("back in the settings", || find("Play").is_ok());
 
+        // Depth with a style, so nothing is fetched.
+        let press = |id: &str| find(id).unwrap().GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).unwrap().Invoke().unwrap();
+        press("React");
+        wait_for("the reactions open", || find("Depth").is_ok());
+        let depth: IUIAutomationRangeValuePattern = find("Depth").unwrap().GetCurrentPatternAs(UIA_RangeValuePatternId).unwrap();
+        println!("  {}: {}", find("Depth").unwrap().CurrentName().unwrap(), find("Depth").unwrap().CurrentHelpText().unwrap());
+        assert_eq!(depth.CurrentValue().unwrap(), 0.0);
+        depth.SetValue(40.0).unwrap();
+        wait_for("depth is saved", || file("settings.txt").contains("depth=40"));
+        depth.SetValue(0.0).unwrap();
+        wait_for("and off again", || file("settings.txt").contains("depth=0"));
+        press("Back");
+        wait_for("back from the reactions", || find("Play").is_ok());
+
         // The user's own pictures: two files let go over the window, as from Explorer.
         marked("Mine").Select().unwrap();
         wait_for("pictures are chosen", || file("settings.txt").contains("mine=true"));

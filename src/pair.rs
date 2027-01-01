@@ -181,6 +181,13 @@ fn srgb(f: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> Option<IWICBit
 
 /// Read a picture, cropped and scaled to the screen.
 pub fn load(path: &Path, screen: (u32, u32), focus: (f32, f32)) -> Result<Img> {
+    let mut i = layer(path, screen, focus)?;
+    ground(&mut i.px);
+    Ok(i)
+}
+
+/// The same with what is see-through in it. Its colours are multiplied with their alpha.
+pub fn layer(path: &Path, screen: (u32, u32), focus: (f32, f32)) -> Result<Img> {
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let (frame, (fw, fh), turned) = open(&f, path)?;
@@ -208,7 +215,6 @@ pub fn load(path: &Path, screen: (u32, u32), focus: (f32, f32)) -> Result<Img> {
         small.Initialize(&part, stored.0, stored.1, mode)?;
         let mut px = vec![0u8; stored.0 as usize * stored.1 as usize * 4];
         small.CopyPixels(std::ptr::null(), stored.0 * 4, &mut px)?;
-        ground(&mut px);
         Ok(upright(Img { w: stored.0, h: stored.1, px }, turned))
     }
 }
@@ -254,7 +260,7 @@ fn upright(i: Img, turned: u16) -> Img {
 }
 
 /// Put see-through pictures on a plain ground that what is in them stands out from.
-fn ground(px: &mut [u8]) {
+pub fn ground(px: &mut [u8]) {
     let px = px.as_chunks_mut::<4>().0;
     let (mut sum, mut n) = ([0.0f64; 3], 0.0f64);
     for p in px.iter() {
@@ -357,7 +363,7 @@ impl Map {
         out
     }
 
-    fn stretch(&self) -> Self {
+    pub fn stretch(&self) -> Self {
         let (lo, hi) = self.v.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
         self.each(|v| (v - lo) / (hi - lo).max(1e-6))
     }
@@ -482,6 +488,9 @@ impl Maps {
         (self.blend.shapes, self.blend.fit) = (shapes, fit);
         self.blend.layers = s.layers.take();
         self.alive = std::mem::take(&mut s.alive);
+        if let Ok([a, b]) = <[Map; 2]>::try_from(std::mem::take(&mut s.near)) {
+            self.place(&a, &b);
+        }
         let t = &mut self.traits;
         (t.lines, t.fit) = (shapes.map(|s| s.kind == blend::Kind::Line), fit);
         (t.trust, t.marked) = (s.trust, s.marked);
@@ -489,6 +498,20 @@ impl Maps {
         (self.turn, self.plain, self.why) = suggest(t);
         self.scene = Some(Box::new(s));
         self
+    }
+
+    /// How near everything really is in A and B, in place of what `maps` guessed.
+    fn place(&mut self, a: &Map, b: &Map) {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let fit = |m: &Map| Map::new(w, h, |x, y| m.smooth((x as f32 + 0.5) * m.w as f32 / w as f32 - 0.5, (y as f32 + 0.5) * m.h as f32 / h as f32 - 0.5));
+        let (a, b) = (fit(a), fit(b));
+        let first = opens(&a, &Map { w, h, v: self.relief.iter().map(|r| r[0] as f32 / 65535.0).collect() });
+        let (a, b) = (a.blur(w / 24), b.blur(w / 24));
+        let to = |v: f32| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        for n in 0..w * h {
+            self.arrive[n][3] = to(a.v[n]);
+            (self.relief[n][2], self.relief[n][3]) = (to(first.v[n]), to(b.v[n]));
+        }
     }
 
     /// The one to play for what the user chose.
@@ -517,6 +540,11 @@ fn nearness(l: &Map, e: &Map) -> Map {
     let detail = e.blur(l.w / 40).each(|v| v.sqrt()).stretch();
     let raw = Map::new(l.w, l.h, |x, y| 0.22 * y as f32 / l.h as f32 + 0.78 * detail.at(x as i32, y as i32));
     raw.within(l, l.w / 16, 0.002).stretch()
+}
+
+/// In which order a picture opens when we move through it: the near parts last, as they stand before the rest.
+fn opens(near: &Map, light: &Map) -> Map {
+    near.with(light, |n, l| 0.8 * n + 0.2 * (1.0 - l)).blur(1).even()
 }
 
 pub fn maps(a: &Img, b: &Img) -> Maps {
@@ -558,7 +586,7 @@ pub fn maps(a: &Img, b: &Img) -> Maps {
     let silk = Map::new(w, h, |x, y| 0.86 * x as f32 / h as f32 + 0.50 * (1.0 - y as f32 / h as f32) + 0.22 * bend.at(x as i32, y as i32)).each(|v| v / (0.86 * wide + 0.72));
 
     let (na, nb) = (nearness(&la, &ea), nearness(&lb, &eb));
-    let first = na.with(&ra, |n, l| 0.8 * n + 0.2 * (1.0 - l)).blur(1).even();
+    let first = opens(&na, &ra);
     let ((shift, alike), lines, blend) = std::thread::scope(|s| {
         let way = s.spawn(|| follow(a, b, w, h));
         let lines = [blend::line(a), blend::line(b)];

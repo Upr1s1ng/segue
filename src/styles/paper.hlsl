@@ -10,7 +10,7 @@ float4 ps_style(V i) : SV_Target {
     float px = 2 / res.y;
     float grain = noise(i.pos.xy * 1080 / res.y * 0.45) - 0.5;
     float3 sky = lerp(col[0].rgb, lerp(col[0].rgb, col[1].rgb, lerp(0.10, 0.45, paper())), smoothstep(-0.7, 0.9, p.y));
-    float2 sun = lerp(float2(-0.05, 0.16), float2(0.86, -0.42), pose);
+    float2 sun = lerp(float2(-0.05, 0.16), float2(0.86, -0.42), pose) + side(-0.5);
     float r = length(p - sun), big = lerp(0.44, 0.30, pose);
     // Two rings of paper around the sun, as if the sky were cut too.
     float3 c = sky;
@@ -23,11 +23,12 @@ float4 ps_style(V i) : SV_Target {
     for (int k = 0; k < 6; k++) {
         float f = k;
         float near = (f + 1) / 6;
-        float x = p.x + (0.10 + 0.30 * near) * sin(t * 0.17) + pose * 0.9 * near + f * 3.1;
+        float2 at = p - side(near - 0.5);
+        float x = at.x + (0.10 + 0.30 * near) * sin(t * 0.17) + pose * 0.9 * near + f * 3.1;
         // On the lock screen the sheets form a valley.
-        float valley = lerp(0.30, 0.05, pose) * sq(p.x * 0.75) * near;
+        float valley = lerp(0.30, 0.05, pose) * sq(at.x * 0.75) * near;
         float y = lerp(0.12, 0.30, pose) + 0.165 * f - valley - ridge(x, f) * (1.1 - 0.35 * near) * (1 + 0.18 * energy + 0.45 * beat);
-        float e = p.y - y;
+        float e = at.y - y;
         c *= 1 - 0.34 * exp(-max(-e, 0) * 9) * step(e, px);
         float3 sheet = near < 0.5 ? lerp(lerp(col[1].rgb, col[0].rgb, lerp(0.70, 0.35, paper())), col[2].rgb, near * 2) : lerp(col[2].rgb, col[3].rgb, near * 2 - 1);
         sheet *= 1.10 - 0.28 * smoothstep(0, 0.7, e);

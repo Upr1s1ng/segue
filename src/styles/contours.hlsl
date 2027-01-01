@@ -11,12 +11,15 @@ float4 ps_style(V i) : SV_Target {
     float px = 2 / res.y;
     float light_ = paper();
     float zoom = lerp(1.00, 0.88, pose);
-    float2 z = p * zoom + float2(lerp(31.2, 31.8, pose), 14.4) + circle(0.09, 0.6, 0);
+    float2 from = float2(lerp(31.2, 31.8, pose), 14.4) + circle(0.09, 0.6, 0);
     float swell = 1 + 0.20 * energy + 0.42 * beat;
     const float e = 0.01;
     float2 peak = lerp(float2(0.05, 0.10), float2(0.72, 0.20), pose);
-    float2 d = p - peak;
     float tight = lerp(1.5, 1.1, pose);
+    // What is high is near.
+    [branch] if (lean.x != 0 || lean.y != 0) p -= side(0.8 * (land(p * zoom + from) + 0.70 * swell * exp(-dot(p - peak, p - peak) * tight)) - 0.5);
+    float2 z = p * zoom + from;
+    float2 d = p - peak;
     float hill = 0.70 * swell * exp(-dot(d, d) * tight);
     float h = land(z) + hill;
     float2 g = (float2(land(z + float2(e, 0)), land(z + float2(0, e))) - land(z)) / e * zoom - 2 * tight * d * hill;

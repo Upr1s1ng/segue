@@ -41,6 +41,13 @@ const GLOW_APART: f64 = 480.0;
 /// Music takes hold of a picture, and lets go of it, this slowly.
 const STIR: f64 = 420.0;
 /// All shader rates are multiples of 0.01, so the picture repeats exactly here. Wrapping keeps f32 precise.
+/// How far the eye goes along with the mouse: a third of the screen's height takes it most of the way.
+const REACH: f64 = 2.4;
+/// It goes back to the middle by itself, and everything follows softly.
+const BACK_TO_MIDDLE: f64 = 520.0;
+const FOLLOW: f64 = 130.0;
+/// Faster than this near and far move by more than a third of a pixel between two frames.
+const QUICK: f64 = 0.0008;
 const WRAP: f64 = 200.0 * std::f64::consts::PI;
 /// Longest step taken in one go, so a stall never makes the picture jump.
 const MAX_STEP: f64 = 100.0;
@@ -82,6 +89,10 @@ pub enum Event {
     /// The user's own pictures are shown, not a style.
     Pictures(bool),
     Time(Daytime),
+    /// How far the mouse lets one see to the side, 0..1. 0 = not at all.
+    Depth(f64),
+    /// The mouse moved over the desktop this far, in heights of its screen.
+    Mouse([f64; 2]),
     /// The lock screen now shows a frame made at this time of day.
     LockFrame(Daytime),
     /// Style or colours changed.
@@ -227,6 +238,8 @@ pub struct Look {
     pub wake: f32,
     /// A glint: how far along it is, 0..1, and how strong
     pub glint: (f32, f32),
+    /// From how far to one side the desktop is seen: -1..1 each way, no longer than 1. The mouse does that.
+    pub lean: [f32; 2],
     pub tone: [f32; 5],
     /// 1 = full blur, 0 = sharp
     pub blur: f32,
@@ -235,12 +248,17 @@ pub struct Look {
 
 impl Look {
     pub(crate) fn still(clock: f64, pose: f32, d: Daytime) -> Self {
-        Self { clock: clock as f32, pose, energy: 0.0, beat: 0.0, wave: (0.0, 0.0), glow: 0.0, mid: 0.0, high: 0.0, stir: 0.0, glide: 0.0, wake: 0.0, glint: (0.0, 0.0), tone: d.tone().map(|v| v as f32), blur: 0.0, alpha: 1.0 }
+        Self { clock: clock as f32, pose, energy: 0.0, beat: 0.0, wave: (0.0, 0.0), glow: 0.0, mid: 0.0, high: 0.0, stir: 0.0, glide: 0.0, wake: 0.0, glint: (0.0, 0.0), lean: [0.0; 2], tone: d.tone().map(|v| v as f32), blur: 0.0, alpha: 1.0 }
     }
 
     /// Something is going on that the picture at rest does not show. Light and colour of the day do not count.
     pub fn stirred(&self) -> bool {
-        [self.beat, self.wave.1, self.glow, self.mid, self.high, self.stir, self.glide, self.wake, self.glint.1].iter().any(|v| *v != 0.0)
+        [self.beat, self.wave.1, self.glow, self.mid, self.high, self.stir, self.glide, self.wake, self.glint.1, self.lean[0], self.lean[1]].iter().any(|v| *v != 0.0)
+    }
+
+    /// The same without being seen from one side.
+    pub fn reacts(&self) -> bool {
+        Self { lean: [0.0; 2], ..*self }.stirred()
     }
 
     /// The picture on the lock screen.
@@ -325,6 +343,12 @@ pub struct Engine {
     stir: Spring,
     /// Age in ms of each moment that is going on, in the order of `Moment`.
     moments: [Option<f64>; 4],
+    /// How far the mouse lets one see to the side, 0..1. 0 = not at all.
+    depth: f64,
+    /// Where the mouse has pulled the eye to. It always goes back to the middle by itself.
+    pull: [Spring; 2],
+    /// The eye, which follows softly.
+    lean: [Spring; 2],
     picture: bool,
     flow: bool,
     music: bool,
@@ -375,6 +399,9 @@ impl Engine {
             unlit: GLOW_APART,
             stir: Spring::default(),
             moments: [None; 4],
+            depth: 0.0,
+            pull: Default::default(),
+            lean: Default::default(),
             picture: false,
             flow: false,
             music: false,
@@ -585,6 +612,24 @@ impl Engine {
                     self.begin(m);
                 }
             }
+            Event::Depth(d) => {
+                self.depth = d.clamp(0.0, 1.0);
+                if self.depth == 0.0 {
+                    self.pull = self.pull.map(|_| Spring::default());
+                }
+            }
+            Event::Mouse(d) => {
+                if self.looking() {
+                    // The eye goes along with the mouse, so what is near goes the other way.
+                    let to = [0, 1].map(|n| self.pull[n].x - d[n] * REACH * self.depth);
+                    let far = to[0].hypot(to[1]);
+                    // The further out, the harder to pull: there is never an end to run into.
+                    let was = self.pull[0].x.hypot(self.pull[1].x);
+                    let most = if far > was { far.min(was + (far - was) * (1.0 - was / self.depth).max(0.0)) } else { far };
+                    let k = if far > 1e-9 { most / far } else { 0.0 };
+                    (0..2).for_each(|n| self.pull[n].x = to[n] * k);
+                }
+            }
             Event::Pictures(p) => self.picture = p,
             Event::Time(d) => {
                 if self.time != d {
@@ -638,6 +683,7 @@ impl Engine {
     /// Nothing of music, charger or a moment is left.
     fn hush(&mut self) {
         (self.beat, self.mid, self.high, self.glow, self.stir) = Default::default();
+        (self.pull, self.lean) = Default::default();
         (self.lit, self.unlit) = (0.0, GLOW_APART);
         (self.pulse, self.after, self.moments) = (None, None, [None; 4]);
     }
@@ -650,6 +696,16 @@ impl Engine {
     /// Music may move the user's picture: only once it stands there by itself, so that it sets in from nothing.
     fn stirring(&self) -> bool {
         self.picture && self.flowing() && !self.playing() && self.pose == Spring::at(1.0)
+    }
+
+    /// The mouse may move near and far against each other now.
+    pub fn looking(&self) -> bool {
+        self.depth > 0.0 && self.phase == Phase::Live && self.awake() && self.layer && !self.paused && self.pose == Spring::at(1.0)
+    }
+
+    /// Near and far are not where they are at rest.
+    pub fn leaning(&self) -> bool {
+        (self.pull, self.lean) != Default::default()
     }
 
     /// Begin at rest.
@@ -695,6 +751,7 @@ impl Engine {
             && self.pose == Spring::at(1.0)
             && self.tone == self.tone_goal().map(Spring::at)
             && self.hushed()
+            && !self.leaning()
             && self.swap.is_none()
             && !self.flowing()
     }
@@ -767,6 +824,10 @@ impl Engine {
         self.mid.step(mid, at(&self.mid, mid, (90.0, 240.0)), dt);
         self.high.step(high, at(&self.high, high, (40.0, 160.0)), dt);
         self.stir.step(if stirring { calm } else { 0.0 }, STIR, dt);
+        for (p, l) in self.pull.iter_mut().zip(&mut self.lean) {
+            p.step(0.0, BACK_TO_MIDDLE, dt);
+            l.step(p.x, FOLLOW, dt);
+        }
         self.unlit += dt;
         if loud > self.lit && (self.unlit >= GLOW_APART || self.unlit < GLOW.0) {
             // The first moments of a rise still find out how far it goes.
@@ -828,6 +889,7 @@ impl Engine {
             glide: strong(Moment::Song) as f32,
             wake: strong(Moment::Back) as f32,
             glint: (smooth(0.0, 1.0, glint.1) as f32, (glint.0 * power) as f32),
+            lean: self.lean.map(|s| s.x as f32),
             tone: self.tone.map(|s| s.x as f32),
             blur: 0.0,
             alpha: 1.0,
@@ -843,6 +905,8 @@ impl Engine {
             prepare,
             swap: self.swap.map_or(0.0, |age| 1.0 - smooth(0.0, SWAP, age)) as f32,
             gap: match self.speed() {
+                _ if self.lean.iter().any(|s| s.v.abs() > QUICK) => 12.0,
+                s if self.leaning() && s < 0.1 => 30.0,
                 _ if self.playing() || self.pulse.is_some() || self.swap.is_some() || self.moments != [None; 4] => 12.0,
                 _ if self.picture => if self.hushed() && !self.flowing() { 62.0 } else { 30.0 },
                 s if s < 0.012 => 62.0,
@@ -1526,6 +1590,77 @@ mod tests {
     }
 
     #[test]
+    fn the_mouse_moves_near_and_far_and_they_come_back_without_a_jump() {
+        for strength in [0.1, 0.6, 1.0] {
+            let mut e = engine();
+            e.on(Event::Pictures(true), 0.0);
+            e.settle();
+            e.on(Event::Mouse([0.5, 0.0]), 0.0);
+            assert!(!e.looking() && !e.leaning(), "off until asked for");
+            e.on(Event::Depth(strength), 0.0);
+            assert!(e.looking() && !e.moving(), "the mouse is still, so nothing is drawn");
+            let (mut was, mut most, mut steps) = ([0.0f32; 2], 0.0f32, 0.0f32);
+            let mut watch = |e: &Engine| {
+                let l = e.view().desktop.lean;
+                steps = steps.max((l[0] - was[0]).hypot(l[1] - was[1]));
+                most = most.max(l[0].hypot(l[1]));
+                was = l;
+                l
+            };
+            // From side to side as fast as anybody can, and then it is let go.
+            let mut t = 0.0f64;
+            while t < 2000.0 {
+                e.on(Event::Mouse([0.12 * (t / 90.0).cos(), 0.08 * (t / 130.0).sin()]), t);
+                t += F;
+                e.tick(t);
+                watch(&e);
+            }
+            let left = watch(&e);
+            assert!(e.moving() && most <= strength as f32 && steps < 0.16, "{strength}: {most} {steps}");
+            assert!(left != [0.0; 2]);
+            let (mut last, until) = (9.0f32, t + 5000.0);
+            while e.moving() && t < until {
+                let before = e.view().desktop.lean;
+                t += F;
+                e.tick(t);
+                let l = e.view().desktop.lean;
+                last = (l[0] - before[0]).hypot(l[1] - before[1]);
+            }
+            // 1.0 is less than 3 % of the height, so this is a small part of a pixel on any screen.
+            assert!(!e.moving() && e.view().desktop == e.still() && last < 0.004, "{strength}: the last step is {last}");
+        }
+    }
+
+    #[test]
+    fn near_and_far_wait_while_nobody_may_see_them_move() {
+        let on = || {
+            let mut e = engine();
+            e.on(Event::Pictures(true), 0.0);
+            e.settle();
+            e.on(Event::Depth(1.0), 0.0);
+            e.on(Event::Mouse([0.3, 0.2]), 0.0);
+            run(&mut e, 0.0, 200.0, |_, _| {});
+            assert!(e.leaning());
+            e
+        };
+        // Gentle, battery saver and safe mode set it to nothing. What has moved goes back softly.
+        let mut e = on();
+        let was = e.view().desktop.lean;
+        e.on(Event::Depth(0.0), 200.0);
+        assert!(!e.looking() && e.view().desktop.lean == was);
+        run(&mut e, 200.0, 4000.0, |_, _| {});
+        assert!(!e.leaning() && !e.moving());
+        // An unlock begins and ends with the picture as it is.
+        let mut e = on();
+        e.on(Event::Lock, 200.0);
+        assert!(!e.looking() && e.view().desktop == e.still() && !e.moving());
+        e.on(Event::Mouse([0.3, 0.2]), 210.0);
+        e.on(Event::Unlock, 300.0);
+        e.on(Event::Mouse([0.3, 0.2]), 310.0);
+        run(&mut e, 300.0, 300.0 + HOLD + 200.0, |_, v| assert!(v.desktop.lean == [0.0; 2] && v.overlay.is_none_or(|o| o.lean == [0.0; 2])));
+    }
+
+    #[test]
     fn a_stall_never_skips_far_ahead() {
         let mut e = engine();
         e.on(Event::Music { on: true, flow: true }, 0.0);
@@ -1550,7 +1685,7 @@ mod tests {
         let clock = |f: f64| {
             let mut e = engine();
             e.on(Event::Unlock, 0.0);
-            let mut t = 0.0;
+            let mut t = 0.0f64;
             while t < 1500.0 {
                 e.tick(t);
                 t += f;

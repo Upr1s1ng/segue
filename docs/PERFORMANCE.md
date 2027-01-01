@@ -19,6 +19,8 @@ Your own pictures (0.1.5): 3.3 to 7.0 ms per frame in the busiest quarter of a s
 
 Your own picture reacting on the desktop (0.1.7): 1.4 ms per frame with music, at 30 frames a second or 20 with Gentle on, 2.8 to 3.6 ms with the wave of the charger, and nothing at all when nothing happens.
 
+Depth (0.1.8), while the mouse moves over the desktop: 2.6 ms per frame, 4.4 ms together with music. At 3840×2160, drawn without a screen, 9.3 and 15.5 ms; there Segue would draw smaller or less often. Nothing is drawn while the mouse is still. With the mouse moving over other windows Segue took 0 to 16 ms of processor time in 4 seconds.
+
 On battery the same work takes about twice as long. Measured on an earlier build with a sharp picture filling the screen: ribbons 7.6 ms, ink 6.3 ms, blobs 4.4 ms, and 3.3, 2.6 and 2.0 ms with Gentle on. A lightly blurred frame is the most expensive: up to 13.9 ms, or 7.4 ms with Gentle on.
 
 Segue aims for 6 ms. Above that it draws smaller while things move, then drops to 30 frames a second. A picture at rest is always at full size.

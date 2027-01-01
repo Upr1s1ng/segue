@@ -2,7 +2,7 @@
 //! the mouse, the keyboard and screen readers, so they cannot disagree.
 //! Lengths are in window units; the window scales them to the screen.
 use crate::pair::Turn;
-use crate::settings::{Gentle, Preset, Rgb, Settings, POWER, SPEED};
+use crate::settings::{Gentle, Preset, Rgb, Settings, DEPTH, POWER, SPEED};
 
 pub const W: f32 = 1190.0;
 pub const H: f32 = 752.0;
@@ -66,6 +66,8 @@ pub enum Id {
     Own,
     Speed,
     Power,
+    /// Near and far move with the mouse.
+    Depth,
     Charger,
     Battery,
     Music,
@@ -279,14 +281,15 @@ pub const REACTIONS: [(Id, &str); 8] = [
 const LIST: f32 = 48.0;
 const TALL: f32 = 58.0;
 const FORCE: f32 = LIST + 8.0 * TALL + 14.0;
-/// What is said about listening to the sound, at the end of that page.
-pub const LISTENS: R = R::new(SIDE, FORCE + ROW + 12.0, SIDE_W, 76.0);
+/// What is said about depth and about listening to the sound, at the end of that page.
+pub const DEEP: R = R::new(SIDE, FORCE + 2.0 * ROW + 8.0, SIDE_W, 50.0);
+pub const LISTENS: R = R::new(SIDE, FORCE + 2.0 * ROW + 62.0, SIDE_W, 76.0);
 /// Cards behind the settings, and the lines that part their rows.
 const UNLOCK: R = R::new(20.0, 676.0, 768.0, 58.0);
 pub const GENTLE: R = R::new(SIDE, 518.0 + 3.0 * ROW, SIDE_W, 58.0);
 pub fn cards(mine: bool, react: bool) -> Vec<R> {
     if react {
-        return vec![UNLOCK, R::new(SIDE, LIST, SIDE_W, REACTIONS.len() as f32 * TALL), R::new(SIDE, FORCE, SIDE_W, ROW)];
+        return vec![UNLOCK, R::new(SIDE, LIST, SIDE_W, REACTIONS.len() as f32 * TALL), R::new(SIDE, FORCE, SIDE_W, 2.0 * ROW)];
     }
     let mut v = vec![UNLOCK, R::new(SIDE, 518.0, SIDE_W, 3.0 * ROW + GENTLE.h)];
     v.extend(if mine { vec![R::new(SIDE, 168.0, SIDE_W, 196.0), R::new(SIDE, motion(true), SIDE_W, 2.0 * motion_row(true))] } else { vec![R::new(SIDE, 392.0, SIDE_W, 2.0 * ROW), R::new(SIDE, 168.0, SIDE_W, 54.0), R::new(SIDE, 266.0, SIDE_W, 2.0 * ROW)] });
@@ -298,6 +301,7 @@ pub fn lines(mine: bool, react: bool) -> Vec<R> {
     let mut v = vec![R::new(UNLOCK.x + UNLOCK.w / 2.0, UNLOCK.y, 1.0, UNLOCK.h)];
     if react {
         v.extend((1..REACTIONS.len()).map(|i| across(LIST + i as f32 * TALL)));
+        v.push(across(FORCE + ROW));
         return v;
     }
     v.push(across(motion(mine) + motion_row(mine)));
@@ -324,7 +328,7 @@ pub fn note(id: Id) -> Option<&'static str> {
     match id {
         Id::OverApps => Some("Off: it plays only where no window is open"),
         Id::ToDesktop => Some("Minimizes all windows behind the animation"),
-        Id::Slot(_) => Some("Press to choose a picture, or drop one here"),
+        Id::Slot(_) => Some("Press to choose a picture, or drop one here. Several see-through PNG files at once become its layers, by name, the first at the back"),
         Id::Turn(0) => Some("Picks the one that suits the two pictures"),
         Id::Turn(6) => Some("Moves shapes both pictures have in common. For two pictures of the same scene"),
         Id::Turn(7) => Some("Moves the things both pictures show to their new places, as if a camera moved. For a new view of the same things"),
@@ -343,10 +347,11 @@ pub fn note(id: Id) -> Option<&'static str> {
         Id::Song => Some("Glides once to the side"),
         Id::Device => Some("A glint for USB and headphones"),
         Id::Return => Some("Wakes up after a minute or more"),
+        Id::Depth => Some("Near and far shift against each other when the mouse moves over the desktop"),
         Id::React => Some("All reactions, each with a switch, and a way to try it"),
         Id::Library => Some("Many more styles and colours to choose from"),
         Id::Heart(_) => Some("Keeps this look among your favourites"),
-        Id::Updates => Some("Off: Segue goes online only when you press the button above"),
+        Id::Updates => Some("When off, Segue looks only when you press the button above"),
         Id::Purge => Some("Settings, presets, favourites and copies of your pictures"),
         Id::Daily => Some("Needs two or more saved pairs"),
         _ => None,
@@ -441,6 +446,7 @@ pub fn items(m: &Model) -> Vec<Item> {
             add(Id::Try(i), R::new(r.right(), r.y + 13.0, 58.0, 32.0), text(false), &format!("Try {}", n.to_lowercase()), m.can_play);
         }
         add(Id::Power, R::new(SIDE + 88.0, FORCE, 208.0, ROW), Kind::Slider(s.power, *POWER.start(), *POWER.end()), "Intensity", true);
+        add(Id::Depth, R::new(SIDE + 88.0, FORCE + ROW, 208.0, ROW), Kind::Slider(s.depth, *DEPTH.start(), *DEPTH.end()), "Depth", true);
         if let Some(b) = m.info {
             v.push(info_item(&INFO, b));
         }
@@ -677,7 +683,8 @@ mod tests {
                 }
                 assert_eq!(hit(&plain, a.r.x + 2.0, a.r.y + 2.0, None, None), Some(a.id));
             }
-            for r in if react { [NOTE, LISTENS] } else { [NOTE, REMARK] } {
+            for r in if react { vec![NOTE, DEEP, LISTENS] } else { vec![NOTE, REMARK] } {
+                assert!(r.bottom() <= H);
                 assert!(plain.iter().all(|a| !overlap(&a.r, &r)), "{r:?} is free");
             }
             let card = cards(set.mine, react);

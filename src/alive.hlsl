@@ -3,6 +3,9 @@
 // With nothing going on it is the picture to the last bit.
 Texture2D cut : register(t2);       // how much each thing covers, one channel per thing. Half as big
 Texture2D fill : register(t3);      // the picture without its things. Alpha = where something was taken out
+Texture2D near : register(t4);      // how near everything is, 0 = far
+Texture2D behind : register(t5);    // the picture with what lies behind its near things around their edges. Alpha = how near that is
+Texture2D pic : register(t6);       // the picture itself, for ps_lean
 
 cbuffer A : register(b1) {
     float4 at[4];       // middle on the screen, 1 / size, radius now
@@ -53,13 +56,15 @@ float4 ps_alive(V i) : SV_Target {
     float stir = sound.w, in_ = max(wave_amp, 0), out_ = max(-wave_amp, 0);
     if (stir == 0 && beat == 0 && sound.x == 0 && wave_amp == 0 && turn.x == 0 && turn.y == 0 && turn.w == 0) {
         float3 c = tex.SampleLevel(smp, i.uv, 0).rgb;
+        if (carry > 0) return float4(c, near.SampleLevel(smp, i.uv, 0).r);
         return float4((plain() ? c : sqrt(saturate(toned(lin(c))))) * alpha, alpha);
     }
     float2 wide = float2(size.x, 1), p = i.uv * wide, mid = wide * 0.5;
     int n = (int)size.z;
 
-    // ---- What lies behind, a little larger and drifting. Bright places in it swell.
-    float2 q = mid + (p - mid - back.xy) * back.z;
+    // ---- What lies behind, a little larger and drifting, near ground more than the sky. Bright places in it swell.
+    float far = 0.6 + 0.8 * smooth_(near, i.uv, whole() * 0.5, 5 + FIT).r;
+    float2 q = mid + (p - mid - back.xy * far) * back.z;
     if (back.w > 0) {
         float e = 0.02;
         float2 up = float2(luma(tex.SampleLevel(smp, (q + float2(e, 0)) / wide, 5).rgb) - luma(tex.SampleLevel(smp, (q - float2(e, 0)) / wide, 5).rgb),
@@ -75,12 +80,13 @@ float4 ps_alive(V i) : SV_Target {
         float r = length(from) + 0.16 * held - 0.30 * (luma(soft(i.uv, 0.12)) - size.w);
         wash = crest((front - r) * way_, in_ > 0 ? 0.30 : 0.55) * abs(wave_amp);
         ahead = exp(-sq((r - front - 0.30) / 0.20)) * in_;
-        q -= from / max(length(from), 1e-3) * 0.014 * wash * way_ * (1 - held);
+        q -= from / max(length(from), 1e-3) * 0.014 * far * wash * way_ * (1 - held);
     }
 
     float2 uq = q / wide;
     float4 f = n > 0 ? fill.SampleLevel(smp, uq, 0) : 0;
     float3 c = lerp(lin(crisp(uq)), lin(f.rgb), f.a);
+    float deep = carry == 0 ? 0 : f.a > 0.5 ? behind.SampleLevel(smp, uq, 0).a : near.SampleLevel(smp, uq, 0).r;
 
     // ---- The things, the nearest first in the list, so from behind to the front here.
     float all_edge = 0, cover_all = 0;
@@ -99,6 +105,7 @@ float4 ps_alive(V i) : SV_Target {
             float others = all - own;
             float3 body = all > 0.004 ? more_ * own / all : more_ * saturate(1 - 40 * others) * saturate(around * 30);
             c = c * (1 - own) + body * b.a;
+            if (carry > 0 && own > 0.4) deep = near.SampleLevel(smp, uk, 0).r;
             cover_all = cover_all * (1 - own) + own;
             rim *= 1 - own;
             all_edge *= 1 - own;
@@ -107,9 +114,9 @@ float4 ps_alive(V i) : SV_Target {
             float2 nrm = off / max(length(off), 1e-4);           // points outwards
             float inside_, outside_;
             if (way[k].z > 0) {
-                float deep = (reach - length(off)) * at[k].z;
-                inside_ = own * exp(-max(deep, 0) / 0.007);
-                outside_ = (1 - own) * exp(min(deep, 0) / 0.012) * 0.55 * around;
+                float in__ = (reach - length(off)) * at[k].z;
+                inside_ = own * exp(-max(in__, 0) / 0.007);
+                outside_ = (1 - own) * exp(min(in__, 0) / 0.012) * 0.55 * around;
             } else {
                 float fine = smooth_cut(uk, 2.5)[k], e_ = 0.030;
                 float2 g = float2(cut.SampleLevel(smp, uk + float2(e_, 0) / wide, LOD + 1)[k] - cut.SampleLevel(smp, uk - float2(e_, 0) / wide, LOD + 1)[k],
@@ -168,7 +175,7 @@ float4 ps_alive(V i) : SV_Target {
     }
     c += (1 - saturate(c)) * rim;
     c *= 1 - 0.20 * turn.y;      // coming back: as if it opened its eyes
-    c = sqrt(saturate(plain() ? c : toned(c)));
+    c = sqrt(saturate(plain() || carry > 0 ? c : toned(c)));
     float g = frac(52.9829189 * frac(dot(floor(i.pos.xy), float2(0.06711056, 0.00583715))));
-    return float4((c + (g - 0.5) / 255 * saturate(8 * (stir + abs(wave_amp) + turn.y + abs(turn.x) + turn.w))) * alpha, alpha);
+    return float4((c + (g - 0.5) / 255 * saturate(8 * (stir + abs(wave_amp) + turn.y + abs(turn.x) + turn.w))) * alpha, carry > 0 ? deep : alpha);
 }

@@ -16,10 +16,12 @@ float4 ps_style(V i) : SV_Target {
     sincos(a, sa, ca);
     float2 q = float2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
     float2 dir = normalize(q);
+    float2 go = float2(lean.x * ca - lean.y * sa, lean.x * sa + lean.y * ca) * 0.06;
     float2 along = float2(-dir.y, dir.x);
     // Dust in a band.
-    float band = q.x * 0.55 + q.y * 0.83 + 1.55;
-    float2 z = q * 1.3 + 40;
+    float2 dust_at = q + go * 0.5;
+    float band = dust_at.x * 0.55 + dust_at.y * 0.83 + 1.55;
+    float2 z = dust_at * 1.3 + 40;
     float n1 = fbm(z, 4), n2 = fbm(z * 1.7 + 3 * n1 + 9, 4);
     float core = exp(-sq((band + 0.5 * (n1 - 0.5)) / 0.42));
     float lane = smoothstep(0.42, 0.62, n2) * exp(-sq((band + 0.35 * (n2 - 0.5)) / 0.20));
@@ -31,7 +33,7 @@ float4 ps_style(V i) : SV_Target {
     float size = 0.055;
     float3 st = 0;
     for (int k = 0; k < 4; k++) {
-        float2 g = q / size + 60 + k * 17;
+        float2 g = (q - go * (k / 3.0 - 0.5)) / size + 60 + k * 17;      // the big ones are near
         float2 cell = floor(g);
         float2 r = rand2(cell + k * 31);
         float2 o = (g - cell - 0.5 - (r - 0.5) * 0.5) * size;

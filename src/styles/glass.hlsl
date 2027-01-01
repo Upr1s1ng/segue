@@ -7,7 +7,7 @@ float3 behind(float2 p, float wide) {
         float f = k;
         float2 lock = float2(0.62 * (f - 1), 0.30 - 0.42 * (k == 1));
         float2 desk = float2(0.35 + 0.60 * f, 0.75 - 0.52 * f);
-        float2 at = lerp(lock, desk, pose) + (1 + 0.35 * energy) * 0.20 * float2(sin(t * 0.23 + f * 2.1), cos(t * 0.19 + f * 1.3));
+        float2 at = lerp(lock, desk, pose) + (1 + 0.35 * energy) * 0.20 * float2(sin(t * 0.23 + f * 2.1), cos(t * 0.19 + f * 1.3)) + side(f / 2 - 1);
         float big = (0.92 - 0.10 * f) * lerp(1.0, 0.92, pose) * (1 + 0.16 * beat);
         float2 d = (p - at) / big;
         // Sharp on the upper side, melting away below, like a sun in haze.

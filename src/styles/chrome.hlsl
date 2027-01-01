@@ -34,7 +34,7 @@ float4 ps_style(V i) : SV_Target {
     float2 slope = g.x * j[0] + g.y * j[1];
     float3 n = normalize(float3(-slope * 0.62, 1));
     float v = 0.5 - 0.5 * n.y * 1.05 + 0.10 * n.x;
-    float3 c = studio(saturate(v), n.x);
+    float3 c = studio(saturate(v + 0.012 * lean.y - 0.008 * lean.x), n.x + 0.15 * lean.x);      // what it mirrors goes along
     c *= lerp(0.72 + 0.28 * n.z, 1, 0.6 * paper());
     float calm = lerp(1, lerp(0.60, 0.85, paper()) + lerp(0.40, 0.15, paper()) * smoothstep(-1.5, 0.4, p.x), pose);
     return finish(c * calm, ring, i.pos);

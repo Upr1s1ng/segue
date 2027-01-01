@@ -80,6 +80,8 @@ pub enum Msg {
     /// Some Windows preference changed.
     Preferences,
     Input,
+    /// The mouse moved. Only after `follow`, and only once.
+    Moved,
     /// Monitors, resolution or scaling changed.
     Screens,
     /// Explorer started again.
@@ -96,6 +98,8 @@ pub enum Msg {
 thread_local! {
     static QUEUE: RefCell<Vec<Msg>> = const { RefCell::new(Vec::new()) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    /// Waiting for the mouse to move.
+    static FOLLOWS: Cell<bool> = const { Cell::new(false) };
     /// Windows hiding the desktop right now.
     static COVERS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
@@ -253,8 +257,11 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             2 => Outcome::Foreign,
             _ => Outcome::Failed,
         })),
-        // Only registered while the overlay is up. Which key it was is never looked at.
+        // Only registered while the overlay is up, or for the mouse alone until it moves. Which key it was is never looked at.
         WM_INPUT => {
+            if FOLLOWS.replace(false) {
+                push(Msg::Moved);
+            }
             let mut raw = RAWINPUT::default();
             let mut n = size_of::<RAWINPUT>() as u32;
             let got = GetRawInputData(HRAWINPUT(l.0 as _), RID_INPUT, Some(&mut raw as *mut _ as _), &mut n, size_of::<RAWINPUTHEADER>() as u32);
@@ -445,6 +452,46 @@ pub fn listen(target: HWND, on: bool) {
     }
 }
 
+/// Hear once when the mouse moves, or no longer. Never while `listen` is on.
+pub fn follow(target: HWND, on: bool) {
+    FOLLOWS.set(on);
+    let (flags, target) = if on { (RIDEV_INPUTSINK, target) } else { (RIDEV_REMOVE, HWND::default()) };
+    let d = [RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: flags, hwndTarget: target }];
+    if let Err(e) = unsafe { RegisterRawInputDevices(&d, size_of::<RAWINPUTDEVICE>() as u32) } {
+        crate::log!("mouse: {e}");
+    }
+}
+
+fn class_of(h: HWND) -> String {
+    let mut b = [0u16; 32];
+    let n = unsafe { GetClassNameW(h, &mut b) } as usize;
+    String::from_utf16_lossy(&b[..n])
+}
+
+/// As Explorer sorts names: 2 comes before 10.
+pub fn by_name(a: &str, b: &str) -> std::cmp::Ordering {
+    unsafe { windows::Win32::UI::Shell::StrCmpLogicalW(&HSTRING::from(a), &HSTRING::from(b)) }.cmp(&0)
+}
+
+pub fn cursor() -> (i32, i32) {
+    let mut p = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut p) }; // fails while Windows asks for a password
+    (p.x, p.y)
+}
+
+/// The height of the screen there, if nothing lies over the desktop.
+pub fn desktop_at((x, y): (i32, i32)) -> Option<f64> {
+    let p = POINT { x, y };
+    unsafe {
+        let top = GetAncestor(WindowFromPoint(p), GA_ROOT);
+        if !["Progman", "WorkerW"].contains(&class_of(top).as_str()) {
+            return None;
+        }
+        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut i).as_bool().then(|| (i.rcMonitor.bottom - i.rcMonitor.top) as f64)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Monitor {
     pub rect: Rect,
@@ -564,9 +611,7 @@ fn inspect(h: HWND) -> Option<Win> {
         if !IsWindowVisible(h).as_bool() || pid_of(h) == std::process::id() {
             return None;
         }
-        let mut b = [0u16; 32];
-        let n = GetClassNameW(h, &mut b) as usize;
-        let class = String::from_utf16_lossy(&b[..n]);
+        let class = class_of(h);
         if only().is_some_and(|o| !class.starts_with(o)) {
             return None;
         }

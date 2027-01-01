@@ -13,7 +13,7 @@ use crate::studio::{Done, Job, Shown, Studio};
 use crate::win::{self, now_ms, Cmd};
 use crate::travel::Scene;
 use crate::update::{self, State, Step, Version};
-use crate::{about, album, faults, lockscreen, log, palette, setup, shelf, startup, uia};
+use crate::{about, album, depth, faults, lockscreen, log, palette, setup, shelf, startup, uia};
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::PathBuf;
@@ -49,6 +49,8 @@ const BLUR_MS: f64 = 250.0;
 /// A slider that is being dragged is not written to disk at every step.
 const SAVE_MS: f64 = 200.0;
 const INFO_MS: f64 = 6000.0;
+/// How long a made-up mouse shows what depth does.
+const DEEP_MS: f64 = 2600.0;
 /// Posted by the tray process: safe mode or Gentle has changed.
 const WM_NEWS: u32 = WM_APP + 1;
 const WM_ABOUT: u32 = WM_APP + 2;
@@ -99,6 +101,8 @@ pub enum In {
     Display(bool),
     /// Which search for an update, and how far it is.
     Update(u32, Step),
+    /// How far the depth model is.
+    Depth(depth::Step),
     /// Show the page about updates.
     About,
     Paint,
@@ -482,6 +486,10 @@ pub struct Panel {
     /// The one that plays without being chosen.
     tried: Option<usize>,
     ask_at: Option<f64>,
+    /// The depth model on its way, or why not. None = nobody has asked.
+    deep: Option<depth::Step>,
+    /// The next pictures are the same ones with better depth.
+    sharper: bool,
     /// What the preview draws. Behind `set` while pictures are being worked on.
     seen: Paint,
     /// Slot whose picture is being moved, and how long the preview shows just that.
@@ -573,6 +581,8 @@ impl Panel {
             aim: None,
             tried: None,
             ask_at: None,
+            deep: None,
+            sharper: false,
             grab: None,
             sizes: HashMap::new(),
             screens,
@@ -623,6 +633,7 @@ impl Panel {
         };
         p.engine.on(Event::Guarded(true), now);
         p.engine.on(Event::Motion(p.set.motion()), now);
+        p.engine.on(Event::Depth(p.set.depth as f64 / 100.0), now);
         p.preferences();
         p.say_state();
         p.follow();
@@ -693,6 +704,35 @@ impl Panel {
             (_, Some(Reason::Budget)) => "On: frames took too long",
             (_, None) => "Off now, nothing is wrong",
         }
+    }
+
+    /// What there is to know about depth, on the page with all reactions.
+    fn deep_note(&self) -> String {
+        let (own, on) = (self.set.mine && self.set.pair.is_some(), self.set.depth > 0);
+        match self.deep {
+            _ if on && self.gentle() => "Depth waits while Gentle is on. Gentle is under General, one page back.".into(),
+            Some(depth::Step::Loading(n)) if on => format!("Near and far move with the mouse. Fetching the depth model: {n}%"),
+            Some(depth::Step::Failed) if on && own => "The depth model could not be fetched, so Segue guesses what is near. Move the slider to try again.".into(),
+            _ if depth::have() || !own => "Near and far move with the mouse over the desktop. Your pictures never leave this PC.".into(),
+            _ => "Near and far move with the mouse. Turning this on fetches a small depth model once, 27 MB from huggingface.co.".into(),
+        }
+    }
+
+    /// Get the depth model if the user wants depth in their own pictures. Without it we guess.
+    fn deepen(&mut self) {
+        let wants = self.set.depth > 0 && self.set.mine && self.set.pair.is_some() && !self.safe();
+        // Tests go online only to this PC.
+        if !wants || self.deep.is_some() || depth::have() || cfg!(test) && std::env::var_os("SEGUE_DEPTH_URL").is_none() {
+            return;
+        }
+        self.deep = Some(depth::Step::Loading(0));
+        let h = self.hwnd.map_or(0, |h| h.0 as usize);
+        depth::fetch(move |s| {
+            push(In::Depth(s));
+            if h != 0 {
+                win::post(HWND(h as _), WM_NULL, 0);
+            }
+        });
     }
 
     fn say(&mut self, text: &str, button: &'static str, act: Act, ms: Option<f64>) {
@@ -780,7 +820,12 @@ impl Panel {
     fn input(&mut self, i: In) {
         match i {
             In::Move(x, y) => {
-                self.mouse = Some((x / self.scale, y / self.scale));
+                let (x, y) = (x / self.scale, y / self.scale);
+                // The preview looks back at the mouse as the desktop does.
+                if let Some((u, v)) = self.mouse.filter(|m| self.down.is_none() && self.demo.is_none() && controls::VIEW.has(m.0, m.1) && controls::VIEW.has(x, y)) {
+                    self.engine.on(Event::Mouse([x - u, y - v].map(|d| (d / controls::VIEW.h) as f64)), self.now);
+                }
+                self.mouse = Some((x, y));
                 if let Some(d) = self.down {
                     self.drag(d);
                 } else {
@@ -824,6 +869,7 @@ impl Panel {
                         Some(Kind::Slot) if moved => {}
                         Some(Kind::Ground | Kind::Spot(_)) => self.let_go(),
                         Some(Kind::Slider(..)) if matches!(d, Id::Pos(_)) => {}
+                        Some(Kind::Slider(..)) if d == Id::Depth => self.show_reaction(d),
                         Some(Kind::Slider(..)) => self.show_motion(),
                         Some(Kind::Hue(_) | Kind::Shade(..) | Kind::Edit | Kind::Scroll(_)) | None => {}
                         _ if self.hot == Some(d) => self.press(d),
@@ -900,6 +946,16 @@ impl Panel {
                         uia::announce(&about::state(&step, self.about.installed));
                     }
                     self.about.step = step;
+                }
+            }
+            In::Depth(s) => {
+                self.deep = Some(s);
+                if !matches!(s, depth::Step::Loading(_)) {
+                    uia::announce(&self.deep_note());
+                }
+                if let (depth::Step::Ready, Some(p)) = (s, self.worn().pics) {
+                    (self.asked, self.sharper) = (Some(p), true);
+                    self.studio.ask(Job::Show(p, self.stage.big()));
                 }
             }
             In::About => self.open_about(),
@@ -1134,23 +1190,21 @@ impl Panel {
         }
     }
 
-    fn import(&mut self, files: Vec<(usize, PathBuf)>) {
-        self.studio.ask(Job::Import(files));
+    /// One file, the layers of a picture, or a picture for each slot.
+    fn import(&mut self, slot: usize, files: Vec<PathBuf>) {
+        self.studio.ask(Job::Import(vec![(slot, files)]));
         self.set.mine = true;
         self.pics_changed = true;
         self.close_pick();
     }
 
-    fn dropped(&mut self, mut files: Vec<PathBuf>) {
-        files.truncate(2);
+    fn dropped(&mut self, files: Vec<PathBuf>) {
         let (x, y) = self.mouse.unwrap_or_default();
         // On a slot it goes there, on the rest of the settings to the nearer one, and elsewhere onto the desktop.
         let slot = if self.set.mine && x > controls::slot(0).x { (x > (controls::slot(0).right() + controls::slot(1).x) / 2.0) as usize } else { 1 };
         let slot = if controls::VIEW.has(x, y) { 1 } else { slot };
-        match files.len() {
-            0 => {}
-            1 => self.import(vec![(slot, files.remove(0))]),
-            _ => self.import(files.into_iter().enumerate().collect()),
+        if !files.is_empty() {
+            self.import(slot, files);
         }
     }
 
@@ -1385,6 +1439,9 @@ impl Panel {
                 match r {
                     Ok(s) if wanted => {
                         let was = self.said();
+                        if std::mem::take(&mut self.sharper) {
+                            self.stage.gfx.keep(&[]);
+                        }
                         self.shown = Some(s);
                         self.follow();
                         let now = self.said();
@@ -1412,7 +1469,10 @@ impl Panel {
             match r {
                 Ok(c) => {
                     good[i.min(1)] = Some(Pic { id: c.id, pos: 50 });
-                    if c.small {
+                    if c.layers > 1 {
+                        let text = format!("Made of {} layers, in the order of their names with the first at the back.", c.layers);
+                        self.say(&text, "Close", Act::Nothing, Some(INFO_MS));
+                    } else if c.small {
                         self.say("This picture is small, so it will look a little soft.", "Close", Act::Nothing, Some(INFO_MS));
                     }
                 }
@@ -1420,6 +1480,7 @@ impl Panel {
                     log!("settings: a picture could not be used: {e}");
                     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
                     let text = match ext.as_str() {
+                        _ if e.code() == ERROR_BAD_LENGTH.to_hresult() => "The layers of a picture all have to be of the same size.",
                         _ if e.code() == E_OUTOFMEMORY => "This picture is too big. Up to 200 megapixels work.",
                         "heic" | "heif" | "avif" => "Windows needs “HEIF Image Extensions” from its Store to read this file.",
                         _ => "This file could not be read as a picture. Try a JPG or PNG.",
@@ -1577,6 +1638,13 @@ impl Panel {
         match id {
             Id::Speed => self.set.speed = ten(settings::SPEED),
             Id::Power => self.set.power = ten(settings::POWER),
+            Id::Depth => {
+                self.set.depth = ten(settings::DEPTH);
+                self.engine.on(Event::Depth(self.set.depth as f64 / 100.0), self.now);
+                if self.deep == Some(depth::Step::Failed) {
+                    self.deep = None;
+                }
+            }
             Id::Pos(n) => return self.reframe(n, v),
             Id::Scroll => {
                 self.lib.to = v.clamp(0.0, 100.0) / 100.0 * shelf::max_scroll(self.lib.list.len());
@@ -1671,7 +1739,9 @@ impl Panel {
                     _ => return,
                 };
                 self.slide(f, to.max(0.0));
-                if !pos {
+                if f == Id::Depth {
+                    self.show_reaction(f);
+                } else if !pos {
                     self.show_motion();
                 }
             }
@@ -1909,9 +1979,9 @@ impl Panel {
             Id::Shelf(i) => self.take(i),
             Id::Heart(i) => self.love(i),
             Id::Surprise => self.surprise(),
-            Id::Slot(n) => match browse(self.hwnd, w!("Choose a picture")) {
-                Ok(None) => {}
-                Ok(Some(f)) => self.import(vec![(n, f)]),
+            Id::Slot(n) => match browse(self.hwnd, w!("Choose a picture, or all the PNG layers of one"), true) {
+                Ok(f) if f.is_empty() => {}
+                Ok(f) => self.import(n, f),
                 Err(e) => log!("settings: choosing a picture: {e}"),
             },
             Id::Swap => {
@@ -1971,7 +2041,7 @@ impl Panel {
                 }
             }
             Id::Done => self.close_pick(),
-            Id::Photo => match browse(self.hwnd, w!("Take colours from a photo")).and_then(|f| f.map(|f| palette::from_photo(&f)).transpose()) {
+            Id::Photo => match browse(self.hwnd, w!("Take colours from a photo"), false).and_then(|f| f.first().map(|f| palette::from_photo(f)).transpose()) {
                 Ok(None) => {}
                 Ok(Some(c)) => self.restyle(|s| s.colors = Some(c)),
                 Err(e) => {
@@ -2170,7 +2240,7 @@ impl Panel {
         let pics = self.pics_changed && (last || !waits);
         self.pics_changed &= !pics;
         settings::change(|s| {
-            (s.style, s.colors, s.speed, s.power, s.games) = (m.style, m.colors, m.speed, m.power, m.games);
+            (s.style, s.colors, s.speed, s.power, s.depth, s.games) = (m.style, m.colors, m.speed, m.power, m.depth, m.games);
             (s.over_apps, s.to_desktop, s.gentle, s.updates) = (m.over_apps, m.to_desktop, m.gentle, m.updates);
             if m.daily && !s.daily {
                 s.pair_day = faults::today(); // the first change is tomorrow
@@ -2229,12 +2299,14 @@ impl Panel {
             Id::Song => Event::Moment(Moment::Song),
             Id::Device => Event::Moment(Moment::Device),
             Id::Return => Event::Moment(Moment::Back),
+            Id::Depth if self.set.depth > 0 => Event::Depth(self.set.depth as f64 / 100.0),
             _ => return,
         };
         self.last = id;
         self.engine.on(e, self.now);
         let ms = match id {
             Id::Charger => 3500.0,
+            Id::Depth => DEEP_MS,
             Id::Song | Id::Device | Id::Return => return,
             _ => 6000.0,
         };
@@ -2276,6 +2348,12 @@ impl Panel {
             match d.id {
                 Id::Music if !self.set.tones => self.engine.on(Event::Loudness(0.35 + 0.65 * hit(0.0, 5.0)), now),
                 Id::Music | Id::Tones => self.engine.on(Event::Tones([hit(0.0, 5.0), 0.3 + 0.5 * hit(0.25, 2.0), 0.9 * hit(0.5, 6.0)]), now),
+                // The mouse goes once around.
+                Id::Depth => {
+                    let at = |t: f64| { let a = (1.0 - (d.until - t) / DEEP_MS).clamp(0.0, 1.0) * std::f64::consts::TAU; [0.16 * a.sin(), 0.10 * (1.0 - a.cos())] };
+                    let (a, b) = (at(now - dt as f64), at(now));
+                    self.engine.on(Event::Mouse([b[0] - a[0], b[1] - a[1]]), now);
+                }
                 _ => {}
             }
             if now >= d.until || played {
@@ -2313,6 +2391,7 @@ impl Panel {
         }
         if self.save_at.is_some_and(|t| now >= t) {
             self.save();
+            self.deepen();
         }
         if self.info.as_ref().and_then(|i| i.until).is_some_and(|t| now >= t) {
             self.info = None;
@@ -2653,6 +2732,7 @@ impl Panel {
         }
 
         if self.react {
+            c.text(&self.deep_note(), controls::DEEP, Font::Small, Align::Left, true, t.soft)?;
             c.text(LISTENS, controls::LISTENS, Font::Small, Align::Left, true, t.soft)?;
         } else {
             c.text(&self.remark(), controls::REMARK, Font::Small, Align::Right, false, t.soft)?;
@@ -2856,7 +2936,11 @@ impl Panel {
                 if !bare {
                     let row = R::new(r.x - 74.0, r.y, 334.0, r.h);
                     c.text(&i.name, row, Font::Body, Align::Left, false, text)?;
-                    let s = if i.id == Id::Speed { format!("{}.{}×", v / 100, v / 10 % 10) } else { format!("{v}%") };
+                    let s = match i.id {
+                        Id::Speed => format!("{}.{}×", v / 100, v / 10 % 10),
+                        Id::Depth if v == 0 => "Off".into(),
+                        _ => format!("{v}%"),
+                    };
                     c.text(&s, row, Font::Body, Align::Right, false, text)?;
                 }
                 let l = rail(&r);
@@ -3176,19 +3260,25 @@ fn paste() -> Option<String> {
     }
 }
 
-/// Ask for a picture file. None if cancelled.
-fn browse(owner: Option<HWND>, title: PCWSTR) -> Result<Option<PathBuf>> {
+/// Ask for a picture file, or for several. None at all if cancelled.
+fn browse(owner: Option<HWND>, title: PCWSTR, several: bool) -> Result<Vec<PathBuf>> {
     unsafe {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         d.SetTitle(title)?;
+        if several {
+            d.SetOptions(d.GetOptions()? | FOS_ALLOWMULTISELECT)?;
+        }
         d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Pictures"), pszSpec: w!("*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.heif;*.avif") }])?;
         if let Err(e) = d.Show(owner) {
-            return if e.code() == ERROR_CANCELLED.to_hresult() { Ok(None) } else { Err(e) };
+            return if e.code() == ERROR_CANCELLED.to_hresult() { Ok(vec![]) } else { Err(e) };
         }
-        let p = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
-        let path = PathBuf::from(p.to_string().unwrap_or_default());
-        CoTaskMemFree(Some(p.0 as _));
-        Ok(Some(path))
+        let all = d.GetResults()?;
+        (0..all.GetCount()?).map(|i| {
+            let p = all.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = PathBuf::from(p.to_string().unwrap_or_default());
+            CoTaskMemFree(Some(p.0 as _));
+            Ok(path)
+        }).collect()
     }
 }
 
@@ -3873,6 +3963,19 @@ mod tests {
         assert!(q.set.pair == p.set.pair && (q.seen.pics == q.set.pair || q.framing.is_some()));
     }
 
+    #[test]
+    fn several_files_are_layers_or_a_pair() {
+        let (mut p, _one) = panel(true, 1.0);
+        give(&mut p, &["layer 10.png", "layer 1.png", "layer 2.png"].map(sample), None);
+        let two = p.set.pair.unwrap();
+        assert!(two.a.id == two.b.id && p.info.as_ref().unwrap().text.contains("3 layers"), "one picture");
+        give(&mut p, &[sample("wide-colours.png"), sample("turned.jpg")], None);
+        let two = p.set.pair.unwrap();
+        assert!(two.a.id != two.b.id, "one for each slot");
+        give(&mut p, &[sample("layer 1.png"), sample("clear.png")], Some(Id::Slot(0)));
+        assert!(p.info.as_ref().unwrap().text.contains("same size") && p.set.pair == Some(two));
+    }
+
     /// Two pictures of a red ball, elsewhere and of another size.
     fn balls() -> [PathBuf; 2] {
         [([300.0, 250.0], 80.0, "ball-a.png"), ([700.0, 200.0], 130.0, "ball-b.png")].map(|([x, y], r, name)| {
@@ -4264,6 +4367,60 @@ mod tests {
         assert_eq!(p.focus, Some(Id::React));
     }
 
+    #[test]
+    fn depth_is_off_until_asked_for_and_shows_itself() {
+        let (mut p, _one) = panel(true, 1.0);
+        give(&mut p, &balls(), None);
+        p.info = None;
+        worked(&mut p, "ready", calm);
+        wait(&mut p, 20_000.0);
+        p.draw().unwrap();
+        let rest = seen(&p);
+        let over = |p: &mut Panel, x: f32| p.input(In::Move(controls::VIEW.x + x, controls::VIEW.y + 200.0));
+        over(&mut p, 100.0);
+        over(&mut p, 200.0);
+        wait(&mut p, 50.0);
+        assert!(!p.moving(), "off at first");
+
+        click(&mut p, Id::React);
+        p.input(In::Focus(Id::Depth));
+        key(&mut p, VK_END);
+        assert!(p.item(Id::Depth).unwrap().kind == Kind::Slider(100, 0, 100) && p.moving());
+        wait(&mut p, 600.0);
+        p.draw().unwrap();
+        assert!(seen(&p) != rest, "shows what it does");
+        wait(&mut p, 9000.0);
+        assert!(!p.moving() && settings::get().depth == 100);
+        p.draw().unwrap();
+        assert!(seen(&p) == rest, "and ends on exactly the picture");
+        // Under the real mouse too.
+        over(&mut p, 100.0);
+        over(&mut p, 200.0);
+        wait(&mut p, 150.0);
+        p.draw().unwrap();
+        assert!(p.moving() && seen(&p) != rest);
+        wait(&mut p, 9000.0);
+        p.draw().unwrap();
+        assert!(!p.moving() && seen(&p) == rest);
+        key(&mut p, VK_HOME);
+        wait(&mut p, 300.0);
+        assert!(!p.moving() && settings::get().depth == 0);
+
+        // Every word of the note fits, whatever it says.
+        for on in [0, 100] {
+            p.set.depth = on;
+            for gentle in [Gentle::Off, Gentle::On] {
+                p.set.gentle = gentle;
+                for deep in [None, Some(depth::Step::Loading(100)), Some(depth::Step::Failed), Some(depth::Step::Ready)] {
+                    p.deep = deep;
+                    let note = p.deep_note();
+                    let lines = p.stage.canvas.width(&note, Font::Small) / controls::DEEP.w;
+                    assert!(lines < 2.7, "{lines} {note}");
+                }
+            }
+        }
+    }
+
     /// Writes pictures of the page with all reactions.
     #[test]
     #[ignore]
@@ -4275,6 +4432,8 @@ mod tests {
             shot(&mut p, &format!("{}-react-button", if dark { "dark" } else { "light" }));
             click(&mut p, Id::React);
             click(&mut p, Id::Try(0));
+            p.set.depth = 60;
+            p.arrange();
             wait(&mut p, 900.0);
             shot(&mut p, &format!("{}-react", if dark { "dark" } else { "light" }));
         }

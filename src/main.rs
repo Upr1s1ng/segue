@@ -8,6 +8,7 @@ mod blend;
 mod budget;
 mod canvas;
 mod controls;
+mod depth;
 mod discs;
 mod engine;
 mod faults;
@@ -17,6 +18,7 @@ mod library;
 mod lockscreen;
 mod log;
 mod model;
+mod mouse;
 mod music;
 mod pair;
 mod palette;
@@ -76,7 +78,11 @@ fn main() {
         Some("--settings") => panel::run(args.get(1).is_some_and(|a| a == "about")),
         Some("--look") => safety::look(),
         Some("--update-look") => update::look(),
-        Some("--cut") => model::work(),
+        Some("--cut") => model::work(None),
+        Some("--deep") => match [1, 2].map(|n| args.get(n).and_then(|v| v.parse().ok()).filter(|v| (14..=2000).contains(v))) {
+            [Some(w), Some(h)] => model::work(Some((w, h))),
+            _ => Err(E_INVALIDARG.into()),
+        },
         Some("--pictures") => album::work(&args[1..]),
         Some("--stop") => setup::stop(),
         Some("--give-back") => match setup::give_back() {

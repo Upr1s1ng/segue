@@ -15,7 +15,7 @@ uniform float t, pose, energy, beat, wave, wave_amp;
 uniform vec4 col[4];
 uniform vec3 tint;
 uniform float sat, light, alpha;
-uniform vec4 sound, turn;
+uniform vec4 sound, turn, lean;
 uniform highp sampler2D tex, cells, desk, arrive, relief, shift;
 in vec2 at_uv;
 out vec4 shown;
@@ -124,6 +124,7 @@ void main() {
   const vsBlobs = `#version 300 es
 precision highp float;
 uniform float t, pose, energy, beat;
+uniform vec4 lean;
 out vec2 at_uv;
 flat out vec3 at[8];
 float sq(float x) { return x * x; }

@@ -2,6 +2,15 @@
 
 Newest first.
 
+## 0.1.8
+
+- Depth: move the mouse over the desktop, and near and far parts of the picture shift a little against each other, as if you looked through a window. It works with your own pictures and with all 12 styles. It is off until you set its strength on the Reactions page in Settings. Desktop icons stay where they are
+- It draws only while you move the mouse over the desktop itself, and stops as soon as everything is still again. It waits with Gentle, on battery saver and in safe mode
+- To tell near from far in your pictures, Segue can use a second small AI model. It is not part of the installer: Settings fetches it once (27 MB) when you turn Depth on with pictures of your own. Without it, or offline, Segue goes by what it can see itself. Your pictures stay on your PC
+- With that model, the Depth, Travel and Flight transitions use true near and far as well, and so do the reactions to music and the charger
+- Layered pictures: choose or drop several PNG files at once, and those you can see through become the layers of one picture. They are sorted by name, the first one at the back
+- Your pictures are prepared again once after this update
+
 ## 0.1.7
 
 - Your own pictures now react, and from within: with music the things in them drift apart and swell a little and bright places glow, plugging in the charger sends light up from below that lights their edges, unplugging lets it sink again, and a low battery makes the picture calmer and paler. With nothing going on, the desktop is exactly your picture and nothing is drawn

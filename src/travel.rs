@@ -3,6 +3,7 @@
 //! Then, for every frame, only where each of them is. No GPU here.
 use crate::alive::Alive;
 use crate::blend::{layer, main_thing, Found, Layer};
+use crate::depth::{self, Deep, Given};
 use crate::discs::{self, Disc};
 use crate::pair::{Img, Map};
 use crate::things::{self, Grid};
@@ -89,6 +90,8 @@ pub struct Scene {
     pub layers: Option<Box<[Layer; 2]>>,
     /// What B needs to react by itself. `Maps::with` takes this too.
     pub alive: Box<Alive>,
+    /// How near everything is in A and B, on a coarse grid. Empty once `Maps::with` has used it.
+    pub near: Vec<Map>,
 }
 
 /// From here on Auto may choose it.
@@ -587,6 +590,13 @@ fn side(i: &Img, marks: &[[f32; 2]], mask: Option<&Map>) -> (Side, Vec<usize>) {
     (Side { w: i.w, h: i.h, back: Img { w: 0, h: 0, px: vec![] }, things, sure, cut }, on)
 }
 
+/// One picture taken apart by itself.
+#[cfg(test)]
+pub fn side_of(i: &Img) -> Side {
+    let m = crate::model::masks(&[i]);
+    side(i, &[], m.as_ref().and_then(|m| m.first())).0
+}
+
 /// The picture without its things.
 fn behind(i: &Img, cut: &[[u8; 4]], things: &[Thing]) -> Img {
     let (w, h) = (i.w as usize, i.h as usize);
@@ -750,7 +760,7 @@ impl Scene {
                 pixels = rest;
             }
         }
-        pixels.is_empty().then_some(Self { a, b, path: Path { cast, camera, far, veil: (night > 0.0).then_some([one, two]), unlike }, trust, found: [fa, fb], ties, marked: marked > 0.0, main: [None; 2], layers: None, alive: Default::default() })
+        pixels.is_empty().then_some(Self { a, b, path: Path { cast, camera, far, veil: (night > 0.0).then_some([one, two]), unlike }, trust, found: [fa, fb], ties, marked: marked > 0.0, main: [None; 2], layers: None, alive: Default::default(), near: vec![] })
     }
 }
 
@@ -1071,7 +1081,13 @@ fn pair_up(a: &View, b: &View, fixed: &[(usize, usize)]) -> Vec<(usize, usize, M
 
 /// Take both apart and find out what went where.
 /// `marks`: x, y in A and x, y in B, all 0..1, of things the user says are the same.
+#[cfg(test)]
 pub fn scene(pa: &Img, pb: &Img, marks: &[[f32; 4]]) -> Scene {
+    scene_of(pa, pb, marks, [None, None])
+}
+
+/// `given`: what is known about the depth of pictures made of layers.
+pub fn scene_of(pa: &Img, pb: &Img, marks: &[[f32; 4]], given: [Option<&Given>; 2]) -> Scene {
     let masks = crate::model::masks(&[pa, pb]);
     let mask = |n: usize| masks.as_ref().and_then(|m| m.get(n));
     let (a, b) = std::thread::scope(|s| {
@@ -1096,7 +1112,17 @@ pub fn scene(pa: &Img, pb: &Img, marks: &[[f32; 4]]) -> Scene {
     }
     let ties = pairs.iter().map(|p| [p.0 as u32, p.1 as u32]).collect();
     let (first, layers) = layers([(pa, &a), (pb, &b)]);
-    let alive = Box::new(Alive::new(pb, &b, |cut, things| behind(pb, cut, things)));
+    // What came in layers needs nobody to guess.
+    let (near, by_model) = match given {
+        [Some(a), Some(b)] => ([a.map(), b.map()], true),
+        _ => {
+            let (mut near, by_model) = depth::of([(pa, &a), (pb, &b)]);
+            near.iter_mut().zip(given).for_each(|(n, g)| if let Some(g) = g { *n = g.map() });
+            (near, by_model)
+        }
+    };
+    let deep = given[1].map_or_else(|| Deep::new(pb, &near[1], by_model), |g| Deep::given(pb, g));
+    let alive = Box::new(Alive::new(pb, &b, deep, |cut, things| behind(pb, cut, things)));
     let most = if pairs.is_empty() { f32::INFINITY } else { pairs.iter().map(|p| a.things[p.0].r.max(b.things[p.1].r)).fold(0.0, f32::max) };
     let (keep_a, keep_b): (Vec<usize>, Vec<usize>) = pairs.iter().map(|p| (p.0, p.1)).unzip();
     a.settle(&keep_a, most);
@@ -1155,7 +1181,7 @@ pub fn scene(pa: &Img, pb: &Img, marks: &[[f32; 4]]) -> Scene {
     // The nearest first, as the pictures have it.
     let depth = |k: &Actor| if k.a != NONE { k.a * 2 } else { k.b * 2 + 1 };
     cast.sort_by_key(depth);
-    Scene { a, b, path: Path { cast, ..main }, trust, found, ties, marked: !fixed.is_empty(), main: first, layers, alive }
+    Scene { a, b, path: Path { cast, ..main }, trust, found, ties, marked: !fixed.is_empty(), main: first, layers, alive, near: near.into() }
 }
 
 /// The main thing in each picture, and both pictures taken apart there if both have one.

@@ -11,6 +11,7 @@ use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingl
 /// Sliders, in percent. Any slower and a preview would outlast the watchdog's patience.
 pub const SPEED: RangeInclusive<u32> = 60..=160;
 pub const POWER: RangeInclusive<u32> = 0..=200;
+pub const DEPTH: RangeInclusive<u32> = 0..=100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
@@ -133,6 +134,8 @@ pub struct Settings {
     pub tones: bool,
     pub speed: u32,
     pub power: u32,
+    /// How far near and far move against each other with the mouse, in percent. 0 = not at all.
+    pub depth: u32,
     /// Do nothing while something runs fullscreen.
     pub games: bool,
     pub gentle: Gentle,
@@ -314,7 +317,7 @@ impl Settings {
 
     fn text(&self) -> String {
         format!(
-            "style={}\ncolors={}\nmine={}\npair={}\ndaily={}\npair_day={}\ncharger={}\nbattery={}\nmusic={}\ntime={}\ntime_own={}\nsong={}\ndevice={}\nback={}\ntones={}\nspeed={}\npower={}\ngames={}\ngentle={}\nover_apps={}\nto_desktop={}\nupdates={}\noff={}\nlock={}\nlock_key={}\nlock_manual={}\n",
+            "style={}\ncolors={}\nmine={}\npair={}\ndaily={}\npair_day={}\ncharger={}\nbattery={}\nmusic={}\ntime={}\ntime_own={}\nsong={}\ndevice={}\nback={}\ntones={}\nspeed={}\npower={}\ndepth={}\ngames={}\ngentle={}\nover_apps={}\nto_desktop={}\nupdates={}\noff={}\nlock={}\nlock_key={}\nlock_manual={}\n",
             self.style.name(),
             self.colors.as_ref().map(hex).unwrap_or_default(),
             self.mine,
@@ -332,6 +335,7 @@ impl Settings {
             self.tones,
             self.speed,
             self.power,
+            self.depth,
             self.games,
             self.gentle.name(),
             self.over_apps,
@@ -366,6 +370,7 @@ impl Settings {
             tones: on("tones", false),
             speed: get("speed").and_then(|v| percent(v, SPEED)).unwrap_or(100),
             power: get("power").and_then(|v| percent(v, POWER)).unwrap_or(100),
+            depth: get("depth").and_then(|v| percent(v, DEPTH)).unwrap_or(0),
             games: on("games", true),
             gentle: Gentle::ALL.into_iter().find(|g| Some(g.name()) == get("gentle")).unwrap_or(Gentle::Auto),
             over_apps: on("over_apps", false),
@@ -399,8 +404,9 @@ mod tests {
         let d = Settings::parse("");
         assert!(d.charger && d.battery && d.music && d.time && d.lock && d.colors.is_none());
         assert!(d.song && d.device && d.back && !d.tones && !d.time_own, "nothing listens to the sound or changes the user's colours unasked");
+        assert_eq!(d.depth, 0, "the mouse moves nothing unasked");
         assert!(!d.over_apps && !d.to_desktop && d.gentle == Gentle::Auto);
-        let s = Settings { style: Style::Ink, colors: Some(Style::Blobs.colors()), music: false, time_own: true, song: false, device: false, back: false, tones: true, speed: 60, power: 200, games: false, gentle: Gentle::On, over_apps: true, to_desktop: true, off: true, lock_key: "a b".into(), lock_manual: true, ..d.clone() };
+        let s = Settings { style: Style::Ink, colors: Some(Style::Blobs.colors()), music: false, time_own: true, song: false, device: false, back: false, tones: true, speed: 60, power: 200, depth: 40, games: false, gentle: Gentle::On, over_apps: true, to_desktop: true, off: true, lock_key: "a b".into(), lock_manual: true, ..d.clone() };
         assert_eq!(Settings::parse(&s.text()), s);
         assert_eq!(Settings::parse("style=nope\ncolors=12 zz\nmusic=maybe\n\n=\nlock"), d);
     }

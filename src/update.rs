@@ -1,5 +1,6 @@
 //! Newer versions. The release page has a list of files with their checksums; its first line names the newest installer.
-//! Segue goes online only here: when the user presses the button, or once a day if they switched that on.
+//! Segue goes online only here: when the user presses the button, or once a day if they switched that on. And once for
+//! the depth model (`depth::fetch`), if they want depth in their own pictures.
 //! Everything from Windows' web parts is loaded on demand, and never in the tray process.
 use crate::{log, safety, settings, win};
 use std::path::{Path, PathBuf};
@@ -93,7 +94,7 @@ fn home() -> String {
 }
 
 /// Read a file from the web. None if there is no such file.
-fn get(url: &str, stop: &AtomicBool, mut far: impl FnMut(u32)) -> Result<Option<Vec<u8>>> {
+pub fn get(url: &str, stop: &AtomicBool, mut far: impl FnMut(u32)) -> Result<Option<Vec<u8>>> {
     let f = HttpBaseProtocolFilter::new()?;
     f.SetAllowUI(false)?;
     f.CacheControl()?.SetReadBehavior(HttpCacheReadBehavior::NoCache)?;
@@ -136,7 +137,8 @@ fn get(url: &str, stop: &AtomicBool, mut far: impl FnMut(u32)) -> Result<Option<
     Ok(Some(v))
 }
 
-fn sum(bytes: &[u8]) -> Result<String> {
+/// SHA-256 in small letters.
+pub fn sum(bytes: &[u8]) -> Result<String> {
     let w = DataWriter::new()?;
     w.WriteBytes(bytes)?;
     let h = HashAlgorithmProvider::OpenAlgorithm(&HashAlgorithmNames::Sha256()?)?.HashData(&w.DetachBuffer()?)?;

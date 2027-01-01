@@ -4,6 +4,7 @@ use crate::engine::{Daytime, Engine, Event, Look, Moment, View};
 use crate::gfx::{self, Gfx, Quality};
 use crate::layout::{self, Rect};
 use crate::lockscreen::{self, Outcome};
+use crate::mouse::Mouse;
 use crate::music::{self, Meter};
 use crate::pair::Pics;
 use crate::safety::{self, Mark, Reason, Safe};
@@ -51,6 +52,8 @@ const WARM_MS: f64 = 1200.0;
 const FOUND_MS: f64 = 15_000.0;
 /// Something with several parts reports more than once.
 const DEVICE_MS: f64 = 4000.0;
+/// What moves with the mouse stays loaded this long after it.
+const KEEP_DEPTH_MS: f64 = 12_000.0;
 /// Tests only: stands in for `Gfx::lost`.
 static FAKE_LOST: AtomicBool = AtomicBool::new(false);
 
@@ -162,6 +165,14 @@ pub struct App {
     looked: bool,
     look_at: Option<f64>,
     looked_at: f64,
+    mouse: Mouse,
+    /// Windows has been asked to tell us when it moves.
+    follows: bool,
+    /// The mouse may go on in a moment: what it takes is kept until then.
+    keep_at: Option<f64>,
+    /// Tests: when a made-up movement began and whether it is over the desktop, and whether the real one counts.
+    fake: Option<(f64, bool)>,
+    real: bool,
     /// Something is still to be drawn, or the GPU still has a frame of ours.
     owed: bool,
     /// After an unlock covered desktops get their final picture too.
@@ -265,6 +276,11 @@ impl App {
             looked: false,
             look_at: Some(now),
             looked_at: now,
+            mouse: Mouse::default(),
+            follows: false,
+            keep_at: None,
+            fake: None,
+            real: false,
             owed: false,
             finish: false,
             paced: now,
@@ -337,6 +353,7 @@ impl App {
                 self.handle(m);
             }
             self.housekeeping();
+            self.watch_mouse();
             self.frame();
             self.wait();
         }
@@ -344,7 +361,7 @@ impl App {
 
     fn handle(&mut self, m: Msg) {
         let now = now_ms();
-        if !matches!(m, Msg::Windows | Msg::Input | Msg::Battery(_) | Msg::Preferences) {
+        if !matches!(m, Msg::Windows | Msg::Input | Msg::Moved | Msg::Battery(_) | Msg::Preferences) {
             log!("event: {m:?}");
         }
         match m {
@@ -434,6 +451,7 @@ impl App {
                 }
                 self.minimize.clear();
                 self.engine.on(Event::Lock, now);
+                self.better();
             }
             Msg::Unlock => {
                 self.finish = true;
@@ -473,6 +491,7 @@ impl App {
                 }
                 self.engine.on(Event::Input, now);
             }
+            Msg::Moved => self.mouse.woke(now),
             Msg::Screens | Msg::Shell | Msg::DesktopGone => {
                 self.layer_fails = 0;
                 self.still = None; // may need another size
@@ -603,6 +622,13 @@ impl App {
             17 => self.engine.on(Event::Moment(Moment::Song), now),
             18 => self.engine.on(Event::Moment(Moment::Device), now),
             19 => self.engine.on(Event::Moment(Moment::Back), now),
+            20 => self.fake = Some((now, true)), // somebody moves the mouse over the desktop for a second
+            21 => self.real = !self.real,
+            22 => self.fake = Some((now, false)), // over other windows, for five
+            23 => {
+                self.saver = !self.saver;
+                self.update_gentle(now);
+            }
             _ => {
                 let s = std::mem::take(&mut self.live);
                 log!("live: {} frames, {} over 25 ms, worst {:.1} ms, moving: {}, {}", s.frames, s.slow, s.worst, self.engine.moving(), s.gpu_text());
@@ -610,8 +636,31 @@ impl App {
         }
     }
 
+    /// Near and far move against each other with the mouse.
+    fn watch_mouse(&mut self) {
+        let now = now_ms();
+        let may = self.engine.looking() && !self.overlay_up && self.gfx.is_some() && (!self.test || self.real || self.fake.is_some());
+        let fake = self.fake.map(|f| now - f.0);
+        let over = self.fake.is_some_and(|f| f.1);
+        // A way round that ends where it began.
+        let made_up = |t: f64| ((500.0 * (t / 160.0).sin()) as i32, (300.0 * (t / 160.0).cos()) as i32);
+        let d = self.mouse.look(now, may, self.engine.moving(), || fake.map_or_else(win::cursor, made_up), |p| if fake.is_some() { over.then_some(1080.0) } else { win::desktop_at(p) });
+        if let Some(d) = d {
+            self.engine.on(Event::Mouse(d), now);
+            self.keep_at = Some(now + KEEP_DEPTH_MS);
+        }
+        if fake.is_some_and(|t| t > if over { 1000.0 } else { 5000.0 }) {
+            (self.fake, self.mouse) = (None, Mouse::default());
+        }
+        if self.mouse.listens != self.follows {
+            self.follows = self.mouse.listens;
+            win::follow(self.main, self.follows);
+        }
+    }
+
     fn housekeeping(&mut self) {
         let now = now_ms();
+        due(&mut self.keep_at, now);
         if !self.guard.alive() && self.guard_at.is_none() {
             // One that dies young will do so again; do not start a process every second for ever.
             let delay = if now - self.guard_born < 60_000.0 { 30_000.0 } else { 1000.0 };
@@ -769,9 +818,16 @@ impl App {
         });
     }
 
+    /// The depth model has come since these were worked out. Nobody is looking now.
+    fn better(&mut self) {
+        if let Some(p) = self.paint.pics.filter(|p| !self.safe && !album::is_best(p, &self.sizes())) {
+            self.make(p);
+        }
+    }
+
     fn made(&mut self, ok: bool, now: f64) {
         let Some(p) = self.making.take() else { return };
-        if !ok {
+        if !ok && !self.ready(&p) {
             self.bad = Some(p); // until the settings change or Segue starts again
         }
         if self.page_at.is_some_and(f64::is_infinite) {
@@ -1075,6 +1131,8 @@ impl App {
             crate::panel::news();
         }
         self.budget.gentle = auto.0;
+        let depth = if auto.0 || self.saver || self.safe { 0.0 } else { self.set.depth as f64 / 100.0 };
+        self.engine.on(Event::Depth(depth), now);
         self.conditions(now);
     }
 
@@ -1333,7 +1391,7 @@ impl App {
         if moving {
             self.trimmed = false;
             self.scan_at.get_or_insert(now + SCAN_MS);
-        } else if !self.trimmed && self.free_at.is_none() && self.rebuild_at.is_none() {
+        } else if !self.trimmed && self.free_at.is_none() && self.rebuild_at.is_none() && self.keep_at.is_none() {
             self.trimmed = true;
             self.scan_at.get_or_insert(now); // start watching the covering windows
             if let Some(g) = &self.gfx {
@@ -1537,7 +1595,7 @@ impl App {
             }
             let build = self.rebuild_at.filter(|_| self.can_build());
             let still = self.still_at.map(|(_, t)| t).filter(|_| !self.engine.dark());
-            let next = [build, still, self.look_at, self.time_at, self.back_at, self.page_at.filter(|t| t.is_finite()), self.export_at, self.scan_at, self.free_at, self.guard_at].into_iter().flatten().reduce(f64::min);
+            let next = [build, still, self.look_at, self.time_at, self.back_at, self.page_at.filter(|t| t.is_finite()), self.export_at, self.scan_at, self.free_at, self.guard_at, self.keep_at, self.mouse.next].into_iter().flatten().reduce(f64::min);
             let ms = next.map_or(INFINITE, |t| (t - now_ms()).max(0.0).ceil() as u32);
             MsgWaitForMultipleObjectsEx(Some(&h), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
