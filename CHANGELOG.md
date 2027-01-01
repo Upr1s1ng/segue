@@ -2,6 +2,10 @@
 
 Newest first.
 
+## 0.1.6
+
+- Fixed: opening Segue from the Start menu showed only Settings if Segue itself was not running, so nothing you chose had any effect. Opening Settings now starts it
+
 ## 0.1.5
 
 - Four new transitions for your own two pictures, for pairs that have nothing in common: Flight flies through the first picture into the second, Shape turns the main shape of one into that of the other, Glow lets the first sink into its light and lights up the second with it, and Strokes breaks the first into brush strokes that settle as the second

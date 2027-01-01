@@ -3308,6 +3308,12 @@ pub fn run(about: bool) -> Result<()> {
             let _ = ShowWindow(h, SW_SHOW);
             let _ = SetForegroundWindow(h);
         }
+        // Without the tray program nothing chosen here would show. If there is one already, a second leaves by itself.
+        let alone = if std::env::var_os("SEGUE_TEST").is_some() { win::test_screens().is_some() } else { FindWindowW(win::MAIN_CLASS, None).is_err() };
+        if alone {
+            log!("settings: Segue is not running, starting it");
+            start_segue();
+        }
         let r = panel.run();
         uia::stop(h);
         album::tidy(); // nothing can be undone any more

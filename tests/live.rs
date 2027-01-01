@@ -760,9 +760,12 @@ impl Aside {
     }
     /// Start it on what is in the data folder.
     fn go(env: &[(&str, &str)]) -> Self {
+        Self::with(&[], env)
+    }
+    fn with(args: &[&str], env: &[(&str, &str)]) -> Self {
         let s: Vec<String> = SCREENS.iter().map(|(x, y)| format!("{x},{y},{},{}", x + SCREEN.0, y + SCREEN.1)).collect();
         let exe = std::env::var("SEGUE_EXE").unwrap_or(env!("CARGO_BIN_EXE_segue").into());
-        let c = Command::new(exe).env("SEGUE_LOG_DIR", log_dir()).env("SEGUE_TEST", "1").env("SEGUE_ONLY", "SegueDummy").env("SEGUE_SCREENS", s.join(";")).envs(env.iter().copied()).spawn().unwrap();
+        let c = Command::new(exe).args(args).env("SEGUE_LOG_DIR", log_dir()).env("SEGUE_TEST", "1").env("SEGUE_ONLY", "SegueDummy").env("SEGUE_SCREENS", s.join(";")).envs(env.iter().copied()).spawn().unwrap();
         Self(c)
     }
     fn windows(&self, class: PCWSTR) -> Vec<HWND> {
@@ -1167,6 +1170,30 @@ fn lock_picture_comes_back() {
             assert!(own == (source(), shown()), "the user's own is back");
         }
     }
+}
+
+/// Opening Settings is enough to have Segue running, and it stays one. About 5 s.
+#[test]
+#[ignore = "starts Segue on made-up monitors"]
+fn settings_starts_segue() {
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    Aside::clean("");
+    let open = || Aside::with(&["--settings"], &[]);
+    let first = open();
+    let pid: u32 = expect(0, "started, pid ", 5000).split("started, pid ").nth(1).unwrap().split(',').next().unwrap().parse().unwrap();
+    expect(0, "built 640x480 + 640x480", 5000);
+    let at = log().len();
+    let second = open();
+    expect(at, "already running, leaving", 5000);
+    let main = windows_of(pid, w!("SegueMain"))[0];
+    for mut s in [first, second] {
+        s.0.kill().unwrap();
+        s.0.wait().unwrap();
+    }
+    ms(500);
+    assert!(unsafe { IsWindow(Some(main)) }.as_bool(), "Segue stays when Settings closes");
+    unsafe { PostMessageW(Some(main), WM_CMD, WPARAM(QUIT), LPARAM(0)) }.unwrap();
+    expect(at, "quit", 3000);
 }
 
 /// The user's own pictures, on made-up monitors. About 30 s.
