@@ -908,8 +908,10 @@ impl Engine {
             swap: self.swap.map_or(0.0, |age| 1.0 - smooth(0.0, SWAP, age)) as f32,
             gap: match self.speed() {
                 _ if self.lean.iter().any(|s| s.v.abs() > QUICK) => 12.0,
-                s if self.leaning() && s < 0.1 => 30.0,
                 _ if self.playing() || self.pulse.is_some() || self.swap.is_some() || self.moments != [None; 4] => 12.0,
+                // The last of it is less than a fifth of a pixel from frame to frame, 16 times a second.
+                s if self.leaning() && s < 0.012 && !self.flowing() && self.lean.iter().all(|s| s.v.abs() < QUICK / 4.0) => 62.0,
+                s if self.leaning() && s < 0.1 => 30.0,
                 _ if self.picture => if self.hushed() && !self.flowing() { 62.0 } else { 30.0 },
                 s if s < 0.012 => 62.0,
                 s if s < 0.1 => 30.0,
@@ -1622,16 +1624,19 @@ mod tests {
             assert!(e.moving() && most <= strength as f32 && steps < 0.16, "{strength}: {most} {steps}");
             assert!(left != [0.0; 2]);
             let (mut last, until) = (9.0f32, t + 5000.0);
-            let mut rush = 1.0;
+            let (mut rush, mut gaps) = (1.0, vec![]);
             while e.moving() && t < until {
                 let before = e.view().desktop.lean;
                 rush = e.rush();
+                gaps.push(e.view().gap);
                 t += F;
                 e.tick(t);
                 let l = e.view().desktop.lean;
                 last = (l[0] - before[0]).hypot(l[1] - before[1]);
             }
             // 1.0 is less than 3 % of the height, so this is a small part of a pixel on any screen.
+            gaps.dedup();
+            assert!(gaps.ends_with(&[30.0, 62.0]), "{strength}: less and less often: {gaps:?}");
             assert!(rush < 0.05, "{strength}: whole again before it rests: {rush}");
             assert!(!e.moving() && e.view().desktop == e.still() && last < 0.004, "{strength}: the last step is {last}");
         }
