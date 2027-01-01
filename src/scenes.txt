@@ -1,0 +1,41 @@
+planet 04060d 1f5fa8 5f8a4a e8f0ff Earthrise
+planet 0a0508 8a3a22 c8703e ffe0c4 Red planet
+planet 030a0a 0f6a62 8ab04a e4ffe8 Green planet
+planet 08061a 4a3ab0 c06ac8 f0dcff Violet planet
+planet 0c0804 9a6a20 e0b060 fff0cc Desert planet
+planet b4cbe4 4f84bc 7aa07a ffffff Day moon
+planet f0cdb8 b0605e d89a6a fff2e0 Peach sky
+valley 86b8dc 4a7f45 7f858c ffe2b0 Summer lake
+valley dcaeb0 5a6a4e 7a6a78 ffcf9a First light
+valley 5a7294 6a7038 86705c ffb45c Golden hour
+valley 2b3560 2c4a48 4a4a62 ff9a7a After sunset
+valley 0a1024 1e3a3c 3a4258 bcd0ff Full moon
+valley b0c6d0 b8662c 7c7470 ffdca0 Autumn
+valley c4d6e4 dfe6ec 8a94a4 fff0e0 Winter morning
+crystal 15122a ff6f91 5a5ce0 ffd2a0 Glasswork
+crystal 06202a 18c0a8 2a78f0 d8ffe0 Mint soda
+crystal 1a0e0a ff8a3c c03a3a ffe0a0 Candle glass
+crystal 101114 8a90a0 50586a f0e8dc Smoked glass
+crystal f0ece8 f0b090 90b0e8 ffffff Milk glass
+crystal f6e6ea f08aa8 b09af0 fff0e0 Rose quartz
+crystal e4f2f4 48bccc 5a8cf0 fff4d8 Poolside
+island 2c4f78 1f8a96 33444a ffb27a Landfall
+island 5a1c2c 14586a 2a1c26 ff7a3c Red evening
+island 0a1a48 0c4a6e 1a2438 9db8ff Night watch
+island 5a6a74 2a5a5e 30363a d8e0d0 Storm light
+island 7fc0ea 1a9ab0 6a6a58 fff4d6 Clear noon
+island f0b8b8 3a98a0 7a5a68 ffe2c8 Pink evening
+island a8e4e8 18b8a8 4a7a4a fffbe0 South sea
+city 060a18 1a2440 ffb060 48b4ff Downtown
+city 0c0618 24123a ff4fa0 38e0e0 Neon city
+city 0c0806 2a1c14 ff9a3c ffd890 Amber city
+city 041010 0e2c2c 5fe0a0 f0e890 Emerald city
+city d8dee6 a8b4c4 f0a860 5a98d0 Morning haze
+city f0d0c8 c49a9c ff8a5c fff0c0 Rose dawn
+diorama f6e3c8 e0825e 74394a fff6e4 Storybook
+diorama dfeee0 5a9a78 1f4a48 fffbe6 Forest tale
+diorama 1a2148 4a5aa0 0c1028 ffe8a8 Night theatre
+diorama 12302c 3a8068 081a1a ffe0a0 Deep forest
+diorama f8dcdc d8708a 6a3a64 fff2ec Blush theatre
+diorama fbeeb8 86b48c 2c6a66 fffdf0 Lemon sky
+diorama e8e0f6 8f7cc8 4a3c80 fffaf0 Lilac hills

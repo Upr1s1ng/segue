@@ -19,6 +19,8 @@ pub const DOWN: f32 = TILE.1 + 40.0;
 const TOP: f32 = 6.0;
 const BAR: R = R::new(W - 16.0, VIEW.y + 6.0, 12.0, VIEW.h - 12.0);
 pub const FIND_MAX: usize = 30;
+/// `Id::Only` of the places with a camera.
+pub const SCENES: usize = Style::ALL.len() + 1;
 pub const TONES: [&str; 3] = ["Any", "Light", "Dark"];
 
 pub struct Shelf<'a> {
@@ -67,10 +69,12 @@ pub fn items(s: &Shelf, info: Option<&str>) -> Vec<Item> {
     add(Id::Find, R::new(W - 440.0, 8.0, 260.0, 32.0), Kind::Edit, "Search the library");
     add(Id::Surprise, R::new(W - 168.0, 8.0, 148.0, 32.0), Kind::Button { icon: Some('\u{E8B1}'), main: true }, "Surprise me");
     let f = s.filter;
-    let w = (W - 40.0 - 12.0 * 6.0) / 13.0;
-    for i in 0..=Style::ALL.len() {
-        let of = i.checked_sub(1).map(|i| Style::ALL[i]);
-        add(Id::Only(i), R::new(20.0 + i as f32 * (w + 6.0), 52.0, w, 32.0), Kind::Choice(f.style == of), of.map_or("All", Style::title));
+    let w = (W - 40.0 - 13.0 * 6.0) / 14.0;
+    let only = |place: usize| R::new(20.0 + place as f32 * (w + 6.0), 52.0, w, 32.0);
+    add(Id::Only(0), only(0), Kind::Choice(f.style.is_none() && !f.scenes), "All");
+    add(Id::Only(SCENES), only(1), Kind::Choice(f.scenes), "3D");
+    for (i, s) in Style::ALL.into_iter().enumerate() {
+        add(Id::Only(i + 1), only(i + 2), Kind::Choice(f.style == Some(s)), s.title());
     }
     for (i, n) in TONES.into_iter().enumerate() {
         add(Id::Tone(i), R::new(20.0 + i as f32 * 60.0, 94.0, 60.0, 32.0), Kind::Choice(f.light == [None, Some(true), Some(false)][i]), n);

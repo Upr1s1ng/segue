@@ -30,6 +30,9 @@ jobs:
           - { name: "pixels 1", args: "gfx::", styles: "ribbons,blobs,ink,aurora" }
           - { name: "pixels 2", args: "gfx::", styles: "paper,chrome,glass,dunes" }
           - { name: "pixels 3", args: "gfx::", styles: "threads,contours,stars,dots" }
+          - { name: "pixels 4", args: "gfx::", styles: "planet,valley" }
+          - { name: "pixels 5", args: "gfx::", styles: "crystal,city" }
+          - { name: "pixels 6", args: "gfx::", styles: "island,diorama" }
     steps:
       - uses: actions/checkout@v7
         with:

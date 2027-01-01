@@ -48,6 +48,23 @@ fn main() {
         .map(|f| (f.file_stem().unwrap().to_str().unwrap().into(), scene.clone() + &read(f.to_str().unwrap())))
         .collect();
     jobs.extend(own.iter().map(|(n, src)| (src, of("ps_style"), n.clone())));
+    // The places with a camera. Those made of triangles also say where the corners are.
+    println!("cargo:rerun-if-changed=src/scenes");
+    println!("cargo:rerun-if-changed=src/space.hlsl");
+    let space = scene.clone() + &read("src/space.hlsl");
+    let places: Vec<(String, String)> = std::fs::read_dir("src/scenes")
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .map(|f| (f.file_stem().unwrap().to_str().unwrap().into(), space.clone() + &read(f.to_str().unwrap())))
+        .collect();
+    for (n, src) in &places {
+        jobs.push((src, of("ps_style"), n.clone()));
+        if src.contains("vs_solid(") {
+            jobs.push((src, of("vs_solid"), format!("vs_{n}")));
+            jobs.push((src, of("ps_solid"), format!("solid_{n}")));
+        }
+    }
+    jobs.push((&space, of("ps_merge"), "merge".into()));
     std::thread::scope(|s| {
         for (src, entry, name) in &jobs {
             let target = if name.starts_with("vs") { s!("vs_5_0") } else { s!("ps_5_0") };

@@ -2,6 +2,13 @@
 
 Newest first.
 
+## 0.1.9
+
+- New in the Library: 3D. Six places with a camera, where unlocking is one camera move from the lock screen to the desktop. Planet: the Earth rises behind the Moon. Valley: down from the mountains to a still lake. Crystal: through a glass ring. Island: up from under water to a calm sea. City: from straight above its streets to the skyline across the bay. Diorama: through clouds of cut paper into a small land
+- 41 looks for them, light and dark. Press 3D above the looks, or search for 3d
+- They react to music, the charger, a low battery, the time of day and the mouse like the other styles. At night lamps go on
+- They are drawn by your PC from a few formulas, so the download grows only a little
+
 ## 0.1.8
 
 - Depth: move the mouse over the desktop, and near and far parts of the picture shift a little against each other, as if you looked through a window. It works with your own pictures and with all 12 styles. It is off until you set its strength on the Reactions page in Settings. Desktop icons stay where they are

@@ -100,7 +100,9 @@ pub struct Gfx {
     vs: ID3D11VertexShader,
     cells: ID3D11ShaderResourceView,
     /// In the order of `Style::ALL`. Made when first drawn, and `shed` lets go of those no longer in use.
-    styles: RefCell<[Option<Program>; Style::ALL.len()]>,
+    styles: RefCell<[Option<Program>; Style::COUNT]>,
+    /// What scenes made of triangles are drawn with. Only while one of them is drawn.
+    solid: RefCell<Option<Solid>>,
     ps_overlay: ID3D11PixelShader,
     cb: ID3D11Buffer,
     /// Where everything is in this frame, for `Turn::Travel` and those after it.
@@ -120,17 +122,60 @@ struct Program {
     ps: ID3D11PixelShader,
     /// Only for a style that works something out once per frame.
     vs: Option<ID3D11VertexShader>,
+    /// Triangles in front of what `ps` draws.
+    mesh: Option<Mesh>,
+}
+
+#[derive(Clone)]
+struct Mesh {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    /// Corners. The shader works out where each one is, so there is nothing to load.
+    n: u32,
+}
+
+/// Triangles need to know what is in front, and four samples per pixel for clean edges.
+struct Solid {
+    ps_merge: ID3D11PixelShader,
+    /// Nearer is larger, the far end is 0.
+    depth: ID3D11DepthStencilState,
+    flat: ID3D11DepthStencilState,
+    target: ID3D11RenderTargetView,
+    seen: ID3D11ShaderResourceView,
+    front: ID3D11DepthStencilView,
+    size: (u32, u32),
 }
 
 macro_rules! code {
     ($($name:literal)*) => { [$(include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cso"))),*] };
 }
 
-/// In the order of `Style::ALL`
-static STYLES: [&[u8]; Style::ALL.len()] = code!("ribbons" "blobs" "ink" "aurora" "paper" "chrome" "glass" "dunes" "threads" "contours" "stars" "dots");
+/// In the order of `Style`
+static STYLES: [&[u8]; Style::COUNT] = code!("ribbons" "blobs" "ink" "aurora" "paper" "chrome" "glass" "dunes" "threads" "contours" "stars" "dots" "planet" "valley" "crystal" "island" "city" "diorama");
 
 /// In the order of `Turn::ALL`
 static TURNS: [&[u8]; Turn::ALL.len()] = code!("melt" "bleed" "silk" "rings" "depth" "match" "travel" "flight" "shape" "glow" "grains");
+
+/// Shaders of the scenes made of triangles, and how many corners they have.
+fn mesh_code(s: Style) -> Option<(&'static [u8], &'static [u8], u32)> {
+    macro_rules! mesh {
+        ($n:literal) => { (include_bytes!(concat!(env!("OUT_DIR"), "/vs_", $n, ".cso")).as_slice(), include_bytes!(concat!(env!("OUT_DIR"), "/solid_", $n, ".cso")).as_slice(), corners(s)) };
+    }
+    Some(match s {
+        Style::Valley => mesh!("valley"),
+        Style::City => mesh!("city"),
+        _ => return None,
+    })
+}
+
+/// Must agree with the numbers at the top of each of those shaders.
+fn corners(s: Style) -> u32 {
+    match s {
+        Style::Valley => 150_768,
+        Style::City => 138_240,
+        _ => 0,
+    }
+}
 
 /// The user's two pictures on the GPU for one size of screen, and the maps that lead one into the other.
 struct Pair {
@@ -418,6 +463,7 @@ impl Gfx {
                 vs: made(vs)?,
                 cells: cells(&dev)?,
                 styles: Default::default(),
+                solid: RefCell::new(None),
                 pairs: RefCell::new(vec![]),
                 alive: RefCell::new(vec![]),
                 ps_overlay: made(over)?,
@@ -436,21 +482,28 @@ impl Gfx {
         if let Some(p) = &self.styles.borrow()[s as usize] {
             return Ok(p.clone());
         }
-        let (mut ps, mut vs) = (None, None);
+        let (mut ps, mut vs, mut mesh) = (None, None, None);
         unsafe {
             self.dev.CreatePixelShader(STYLES[s as usize], None, Some(&mut ps))?;
+            if let Some((vsc, psc, n)) = mesh_code(s) {
+                let (mut v, mut p) = (None, None);
+                self.dev.CreateVertexShader(vsc, None, Some(&mut v))?;
+                self.dev.CreatePixelShader(psc, None, Some(&mut p))?;
+                mesh = Some(Mesh { vs: made(v)?, ps: made(p)?, n });
+            }
             if s == Style::Blobs {
                 self.dev.CreateVertexShader(include_bytes!(concat!(env!("OUT_DIR"), "/vs_blobs.cso")), None, Some(&mut vs))?;
             }
         }
-        let p = Program { ps: made(ps)?, vs };
+        let p = Program { ps: made(ps)?, vs, mesh };
         self.styles.borrow_mut()[s as usize] = Some(p.clone());
         Ok(p)
     }
 
     /// Free the shaders of all styles but these.
     pub fn shed(&self, used: &[Style]) {
-        self.styles.borrow_mut().iter_mut().zip(Style::ALL).filter(|(_, s)| !used.contains(s)).for_each(|(p, _)| *p = None);
+        self.styles.borrow_mut().iter_mut().zip(Style::every()).filter(|(_, s)| !used.contains(s)).for_each(|(p, _)| *p = None);
+        *self.solid.borrow_mut() = None; // large, and made again in no time
     }
 
     /// Hand over the two pictures for screens of this size.
@@ -494,7 +547,7 @@ impl Gfx {
                     rest[8] = Some(self.fixed(blend.grid[0], blend.grid[1], DXGI_FORMAT_R16G16B16A16_UNORM, &[bytes(&blend.moves)])?);
                     let mut vs = None;
                     unsafe { self.dev.CreateVertexShader(blend_code("vs_strokes"), None, Some(&mut vs))? };
-                    strokes = Some((Program { ps: self.pixel(blend_code("ps_strokes"))?, vs }, blend.grid[0] * blend.grid[1]));
+                    strokes = Some((Program { ps: self.pixel(blend_code("ps_strokes"))?, vs, mesh: None }, blend.grid[0] * blend.grid[1]));
                 }
                 Stage::Blend(Box::new(Blend { moves: vec![], layers: None, ..Blend::clone(blend) }))
             }
@@ -873,6 +926,84 @@ impl Gfx {
         }
     }
 
+    /// Triangles, then `sky` wherever there are none, then the four samples of each pixel become one.
+    fn solid(&self, to: &ID3D11RenderTargetView, size: (u32, u32), m: &Mesh, sky: &ID3D11PixelShader, p: Params, blending: bool) -> Result<()> {
+        // Sizes change while it rushes, so this is as large as what it ends up on.
+        let mut full = D3D11_TEXTURE2D_DESC::default();
+        unsafe { to.GetResource()?.cast::<ID3D11Texture2D>()?.GetDesc(&mut full) };
+        let mut held = self.solid.borrow_mut();
+        let had = held.as_ref().map_or((0, 0), |s| s.size);
+        let need = (had.0.max(full.Width).max(size.0), had.1.max(full.Height).max(size.1));
+        if had != need {
+            *held = None;
+            *held = Some(self.solid_at(need)?);
+        }
+        let s = held.as_ref().unwrap();
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let alpha = p.alpha;
+        let p = Params { res: [w, h], alpha: 1.0, ..p };
+        unsafe {
+            let c = &self.ctx;
+            c.UpdateSubresource(&self.cb, 0, None, &p as *const _ as _, 0, 0);
+            c.PSSetShaderResources(0, Some(&[None, Some(self.cells.clone())]));
+            c.VSSetShaderResources(1, Some(&[Some(self.cells.clone())]));
+            c.OMSetBlendState(None, None, u32::MAX);
+            c.OMSetRenderTargets(Some(&[Some(s.target.clone())]), &s.front);
+            c.OMSetDepthStencilState(&s.depth, 0);
+            c.ClearDepthStencilView(&s.front, D3D11_CLEAR_DEPTH.0, 0.0, 0);
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w, Height: h, MaxDepth: 1.0, ..Default::default() }]));
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            c.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            c.PSSetSamplers(0, Some(&[Some(self.smp.clone())]));
+            c.VSSetShader(&m.vs, None);
+            c.PSSetShader(&m.ps, None);
+            c.Draw(m.n, 0);
+            c.VSSetShader(&self.vs, None); // lies at the far end
+            c.PSSetShader(sky, None);
+            c.Draw(3, 0);
+            c.VSSetShaderResources(1, Some(&[None]));
+            c.OMSetRenderTargets(None, None);
+            c.OMSetDepthStencilState(&s.flat, 0);
+            if blending {
+                c.OMSetBlendState(&self.blend, None, u32::MAX);
+            }
+        }
+        unsafe { self.ctx.PSSetShaderResources(12, Some(&[Some(s.seen.clone())])) };
+        self.pass(to, size, (&self.vs, &s.ps_merge), None, Params { alpha, ..Params::default() });
+        unsafe { self.ctx.PSSetShaderResources(12, Some(&[None])) };
+        Ok(())
+    }
+
+    fn solid_at(&self, size: (u32, u32)) -> Result<Solid> {
+        unsafe {
+            let (mut ps, mut depth, mut flat) = (None, None, None);
+            self.dev.CreatePixelShader(include_bytes!(concat!(env!("OUT_DIR"), "/merge.cso")), None, Some(&mut ps))?;
+            let d = D3D11_DEPTH_STENCIL_DESC { DepthEnable: true.into(), DepthWriteMask: D3D11_DEPTH_WRITE_MASK_ALL, DepthFunc: D3D11_COMPARISON_GREATER_EQUAL, ..Default::default() };
+            self.dev.CreateDepthStencilState(&d, Some(&mut depth))?;
+            self.dev.CreateDepthStencilState(&D3D11_DEPTH_STENCIL_DESC { DepthEnable: false.into(), ..d }, Some(&mut flat))?;
+            let t = D3D11_TEXTURE2D_DESC {
+                Width: size.0,
+                Height: size.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 },
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                ..Default::default()
+            };
+            let (mut color, mut front) = (None, None);
+            self.dev.CreateTexture2D(&t, None, Some(&mut color))?;
+            self.dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_D32_FLOAT, BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32, ..t }, None, Some(&mut front))?;
+            let (color, front) = (made(color)?, made(front)?);
+            let (mut target, mut seen, mut dsv) = (None, None, None);
+            self.dev.CreateRenderTargetView(&color, None, Some(&mut target))?;
+            self.dev.CreateShaderResourceView(&color, None, Some(&mut seen))?;
+            self.dev.CreateDepthStencilView(&front, None, Some(&mut dsv))?;
+            Ok(Solid { ps_merge: made(ps)?, depth: made(depth)?, flat: made(flat)?, target: made(target)?, seen: made(seen)?, front: made(dsv)?, size })
+        }
+    }
+
     /// Many small quads over what `pass` has just drawn, with everything still set as it left it.
     fn strokes(&self, p: &Program, n: u32, moves: &Option<ID3D11ShaderResourceView>, blending: bool) {
         unsafe {
@@ -977,6 +1108,11 @@ impl Gfx {
                     unsafe { self.ctx.PSSetShaderResources(2, Some(&[const { None }; SLOTS])) };
                 }
                 None => match self.program(p.style) {
+                    Ok(Program { ps, mesh: Some(m), .. }) => {
+                        if let Err(e) = self.solid(to, size, &m, &ps, params, alpha < 1.0) {
+                            log!("cannot draw {}: {e}", p.style.name());
+                        }
+                    }
                     Ok(s) => self.pass(to, size, (s.vs.as_ref().unwrap_or(&self.vs), &s.ps), None, params),
                     Err(e) => log!("cannot load {}: {e}", p.style.name()), // only when the GPU is gone, and `lost` says so
                 },
@@ -1161,7 +1297,7 @@ mod tests {
     /// All, or `STYLES=glass,dots`.
     fn styles() -> impl Iterator<Item = Style> {
         let only = std::env::var("STYLES").unwrap_or_default();
-        Style::ALL.into_iter().filter(move |s| only.is_empty() || only.split(',').any(|n| n == s.name()))
+        Style::every().filter(move |s| only.is_empty() || only.split(',').any(|n| n == s.name()))
     }
 
     fn settled(d: Daytime) -> Engine {
@@ -1195,7 +1331,9 @@ mod tests {
         let g = make(true);
         let mut bad = vec![];
         for l in crate::library::looks() {
-            let px = g.capture((160, 90), &l.paint(), &Look::lock(Daytime::Any)).unwrap();
+            // A place may start in the dark, under water for one. It counts as what one has on the desktop.
+            let view = if Style::SCENES.contains(&l.style) { settled(Daytime::Any).still() } else { Look::lock(Daytime::Any) };
+            let px = g.capture((160, 90), &l.paint(), &view).unwrap();
             let mean = px.chunks(4).map(|p| 0.114 * p[0] as f64 + 0.587 * p[1] as f64 + 0.299 * p[2] as f64).sum::<f64>() / px.len() as f64 * 4.0 / 255.0;
             if (mean > 0.5) != l.light() && (mean - 0.5).abs() > 0.06 {
                 bad.push(format!("{} {mean:.2}", l.name));
@@ -1209,32 +1347,36 @@ mod tests {
         let g = make(true);
         let held = |g: &Gfx| g.styles.borrow().iter().filter(|p| p.is_some()).count();
         assert_eq!(held(&g), 0, "none before the first picture");
-        for s in Style::ALL {
+        for s in Style::every() {
             g.capture((64, 36), &own(s), &Look::lock(Daytime::Any)).unwrap();
         }
-        assert_eq!(held(&g), 12);
+        assert_eq!(held(&g), Style::COUNT);
+        assert!(g.solid.borrow().is_some(), "the last place was made of triangles");
         g.shed(&[Style::Glass]);
-        assert!(held(&g) == 1 && g.styles.borrow()[Style::Glass as usize].is_some());
+        assert!(held(&g) == 1 && g.solid.borrow().is_none() && g.styles.borrow()[Style::Glass as usize].is_some());
     }
 
     /// Blurred frames are drawn small. That must not show, neither in itself nor where one size takes over from another.
     #[test]
     fn shortcuts_under_the_blur_cannot_be_seen() {
         let g = gfx();
-        let size = (960, 540); // the blur is half as wide here, so all sizes come up
         let mut bad = vec![];
         for s in styles() {
+            // The blur is half as wide in the small size, so all sizes come up. The windows of the city need the real one.
+            let size = if s == Style::City { (1920, 1080) } else { (960, 540) };
             let mut e = unlocked(Daytime::Day, Daytime::Day);
             run(&mut e, 0, 700);
             let look = |blur: f32| Look { blur, ..e.view().desktop };
             for light in [false, true] {
                 let q = Quality { light, ..Quality::FULL };
-                let (mut mean, mut top) = (0.0f64, 0);
+                let (mut mean, mut top, mut stray) = (0.0f64, 0, 0.0f64);
+                let limit = if light { 28 } else { 16 };
                 for px in [30.0, 24.0, 17.0, 15.0, 9.0, 7.0, 6.9, 3.5, 2.0, 1.0] {
                     let l = look(px / 30.0);
                     let (a, b) = (through(&g, size, &own(s), &l, Quality::EXACT), through(&g, size, &own(s), &l, q));
                     mean = mean.max(difference(&a, &b));
                     top = top.max(worst(&a, &b));
+                    stray = stray.max(a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > limit).count() as f64 / a.len() as f64);
                 }
                 // Right at the seams: the step must be no bigger than the blur's own change over that distance, plus rounding.
                 let mut seam = (0.0f64, 0.0);
@@ -1243,9 +1385,11 @@ mod tests {
                     let d = difference(&through(&g, size, &own(s), &above, q), &through(&g, size, &own(s), &below, q));
                     seam = if d > seam.0 { (d, at) } else { seam };
                 }
-                println!("{:<8} light {light:<5} differs by {mean:.2} on average, {top} at most; seam {:.2} at {} px (of 255)", s.name(), seam.0, seam.1);
+                println!("{:<8} light {light:<5} differs by {mean:.2} on average, {top} at most, {:.3} % over {limit}; seam {:.2} at {} px (of 255)", s.name(), stray * 100.0, seam.0, seam.1);
                 // Fewer samples leave a few single pixels further off, in the middle of a blurred movement.
-                if !(mean < 1.5 && top <= if light { 28 } else { 16 } && seam.0 < 1.0) {
+                // So do the stars and lit windows of the places with a camera.
+                let fits = top <= limit || Style::SCENES.contains(&s) && stray < 0.002 && top <= 40;
+                if !(mean < 1.5 && fits && seam.0 < 1.0) {
                     bad.push((s, light));
                 }
             }
@@ -1318,7 +1462,9 @@ mod tests {
             let ms = t.elapsed().as_millis();
             let a = hard.capture(size, &own(s), &l).unwrap();
             println!("{:<8} {ms} ms on the processor, differs by {:.3} on average, {} at most", s.name(), difference(&a, &b), worst(&a, &b));
-            if !(difference(&a, &b) < 0.5 && worst(&a, &b) <= 3) {
+            // A place with a camera has hard edges and stars, where the two may disagree about a pixel here and there.
+            let stray = a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 3).count() as f64 / a.len() as f64;
+            if !(difference(&a, &b) < 0.5 && stray <= if Style::SCENES.contains(&s) { 0.004 } else { 0.0 }) {
                 bad.push(s);
             }
         }
@@ -1347,6 +1493,8 @@ mod tests {
             println!("{s:?}: fastest frame {top:.2} of 255, largest change between frames {jerk:.2}");
             if jerk >= 0.25 * top {
                 println!("{:.2?}", &d[20..110]);
+                let at = (1..d.len()).max_by(|a, b| (d[*a] - d[a - 1]).abs().total_cmp(&(d[*b] - d[b - 1]).abs())).unwrap();
+                println!("at frame {at}: {:.2?}", &d[at.saturating_sub(4)..(at + 5).min(d.len())]);
                 bad.push(s);
             }
             run(&mut e, 8000, 20_000);
@@ -1415,8 +1563,11 @@ mod tests {
         let (_t, desk) = g.texture(size.0, size.1, 1).unwrap();
         let film = g.film(size.0, size.1).unwrap();
         for s in styles() {
-            let (mean, top, n) = cost_of_an_unlock(&g, &film, &desk, size, &own(s), Quality::FULL);
-            println!("\n{:<9} {mean:5.2} ms on average, {top:5.2} at most over 16 frames ({n} frames)", s.name());
+            // The second size is where the budget goes when frames cost twice as much, as on battery.
+            for (what, q) in [("", Quality::FULL), (" at 0.65", Quality { scale: 0.65, ..Quality::FULL })] {
+                let (mean, top, n) = cost_of_an_unlock(&g, &film, &desk, size, &own(s), q);
+                println!("\n{:<9}{what:<8} {mean:5.2} ms on average, {top:5.2} at most over 16 frames ({n} frames)", s.name());
+            }
         }
     }
 
@@ -1965,20 +2116,34 @@ mod tests {
         let size = (w, w * 9 / 16);
         let out = std::path::PathBuf::from(env("OUT", "out/draft"));
         std::fs::create_dir_all(&out).unwrap();
-        let text = std::fs::read_to_string("src/looks.txt").unwrap();
-        for s in Style::ALL.into_iter().filter(|s| env("DRAFT", "").split(',').any(|n| n == s.name() || n == "all")) {
+        let text = std::fs::read_to_string("src/looks.txt").unwrap() + &std::fs::read_to_string("src/scenes.txt").unwrap();
+        for s in Style::every().filter(|s| env("DRAFT", "").split(',').any(|n| n == s.name() || n == "all")) {
             if s as usize > 2 {
-                let src = std::fs::read_to_string("src/scene.hlsl").unwrap() + &std::fs::read_to_string(format!("src/styles/{}.hlsl", s.name())).unwrap();
-                let (mut blob, mut err, mut ps) = (None, None, None);
-                unsafe {
-                    let bytes = |b: &ID3DBlob| std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
-                    if D3DCompile(src.as_ptr() as _, src.len(), None, None, None, s!("ps_style"), s!("ps_5_0"), D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mut blob, Some(&mut err)).is_err() {
-                        println!("{}: {}", s.name(), String::from_utf8_lossy(bytes(&err.unwrap())));
-                        continue;
+                let read = |f: String| std::fs::read_to_string(f).unwrap();
+                let own = if Style::SCENES.contains(&s) { read("src/space.hlsl".into()) + &read(format!("src/scenes/{}.hlsl", s.name())) } else { read(format!("src/styles/{}.hlsl", s.name())) };
+                let src = read("src/scene.hlsl".into()) + &own;
+                let code = |entry: PCSTR, target: PCSTR| unsafe {
+                    let (mut blob, mut err) = (None, None);
+                    let bytes = |b: &ID3DBlob| std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec();
+                    let r = D3DCompile(src.as_ptr() as _, src.len(), None, None, None, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mut blob, Some(&mut err));
+                    if r.is_err() {
+                        println!("{}: {}", s.name(), String::from_utf8_lossy(&bytes(&err.unwrap())));
+                        return None;
                     }
-                    g.dev.CreatePixelShader(bytes(&blob.unwrap()), None, Some(&mut ps)).unwrap();
-                }
-                g.styles.borrow_mut()[s as usize] = Some(Program { ps: ps.unwrap(), vs: None });
+                    Some(bytes(&blob.unwrap()))
+                };
+                let Some(ps) = code(s!("ps_style"), s!("ps_5_0")).and_then(|c| g.pixel(&c).ok()) else { continue };
+                let mesh = if src.contains("vs_solid(") {
+                    let (Some(v), Some(p)) = (code(s!("vs_solid"), s!("vs_5_0")), code(s!("ps_solid"), s!("ps_5_0"))) else { continue };
+                    let mut vs = None;
+                    unsafe { g.dev.CreateVertexShader(&v, None, Some(&mut vs)).unwrap() };
+                    // `// corners: n` in the file, so this needs no build either.
+                    let n = src.split("// corners: ").nth(1).and_then(|t| t.split_whitespace().next()?.parse().ok()).unwrap();
+                    Some(Mesh { vs: vs.unwrap(), ps: g.pixel(&p).unwrap(), n })
+                } else {
+                    None
+                };
+                g.styles.borrow_mut()[s as usize] = Some(Program { ps, vs: None, mesh });
             }
             let looks: Vec<_> = crate::library::parse(&text).filter(|l| l.style == s).collect();
             let which = env("LOOKS", "0");
@@ -2409,7 +2574,7 @@ mod tests {
     #[ignore = "writes pictures"]
     fn lean_styles() {
         let g = gfx();
-        for s in Style::ALL {
+        for s in styles() {
             let shot = |x: f32| g.capture((960, 540), &Paint::style(s, None), &Look { lean: [x, 0.4 * x], ..Look::still(0.0, 1.0, Daytime::Any) }).unwrap();
             save_grid(&format!("out/depth/styles/{}.png", s.name()), (960, 540), &[vec![shot(-1.0), shot(1.0)]]);
         }
@@ -2419,7 +2584,7 @@ mod tests {
     #[test]
     fn styles_have_near_and_far() {
         let g = gfx();
-        for s in Style::ALL {
+        for s in styles() {
             let p = Paint::style(s, None);
             for pose in [0.0, 1.0] {
                 let still = Look::still(3.0, pose, Daytime::Any);
@@ -2427,6 +2592,7 @@ mod tests {
                 let rest = shot(0.0, 0.0);
                 let far = |v: &[u8]| v.iter().zip(&rest).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / v.len() as f64;
                 let (little, l, r, u) = (far(&shot(0.02, 0.0)), far(&shot(-1.0, 0.0)), far(&shot(1.0, 0.0)), far(&shot(0.0, 1.0)));
+                println!("{} {pose}: differ by {little:.2} {l:.2} {r:.2} {u:.2}", s.name());
                 assert!(little < 0.6 && [l, r, u].iter().all(|v| (0.15..14.0).contains(v)), "{} {pose}: {little:.2} {l:.2} {r:.2} {u:.2}", s.name());
             }
         }

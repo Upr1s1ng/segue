@@ -1302,7 +1302,7 @@ fn library_styles() {
     let own = wallpaper();
     {
         let s = Aside::start("style=ribbons");
-        for style in ["aurora", "paper", "chrome", "glass", "dunes", "threads", "contours", "stars", "dots"] {
+        for style in ["aurora", "paper", "chrome", "glass", "dunes", "threads", "contours", "stars", "dots", "planet", "valley", "crystal", "island", "city", "diorama"] {
             let at = log().len();
             std::fs::write(log_dir().join("settings.txt"), format!("lock=false\nmusic=false\ntime=false\nspeed=160\nstyle={style}\n")).unwrap();
             s.send(WM_CMD, SETTINGS);
@@ -1335,7 +1335,8 @@ fn music() {
     expect(0, "built 1920x1080", 5000);
     s.send(WM_TEST, MUSIC);
     let mut dull = vec![];
-    for style in ["ribbons", "blobs", "ink", "aurora", "paper", "chrome", "glass", "dunes", "threads", "contours", "stars", "dots"] {
+    let only = std::env::var("STYLES").unwrap_or_default();
+    for style in ["ribbons", "blobs", "ink", "aurora", "paper", "chrome", "glass", "dunes", "threads", "contours", "stars", "dots", "planet", "valley", "crystal", "island", "city", "diorama"].into_iter().filter(|s| only.is_empty() || only.split(',').any(|n| n == *s)) {
         set(style);
         s.send(WM_CMD, SETTINGS);
         ms(1500);

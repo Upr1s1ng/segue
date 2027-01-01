@@ -112,7 +112,7 @@ pub enum Id {
     Back,
     Find,
     Surprise,
-    /// 0 = all, then as in `Style::ALL`.
+    /// 0 = all, then as in `Style::ALL`, then `shelf::SCENES`.
     Only(usize),
     /// As in `shelf::TONES`.
     Tone(usize),

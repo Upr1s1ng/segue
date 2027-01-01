@@ -27,6 +27,12 @@ pub enum Style {
     Contours,
     Stars,
     Dots,
+    Planet,
+    Valley,
+    Crystal,
+    Island,
+    City,
+    Diorama,
 }
 
 pub type Rgb = [u8; 3];
@@ -48,13 +54,20 @@ impl Style {
         Self::Stars,
         Self::Dots,
     ];
+    /// Places with a camera, "3D" in the library.
+    pub const SCENES: [Self; 6] = [Self::Planet, Self::Valley, Self::Crystal, Self::Island, Self::City, Self::Diorama];
+    pub const COUNT: usize = Self::ALL.len() + Self::SCENES.len();
+
+    pub fn every() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().chain(Self::SCENES)
+    }
 
     pub fn name(self) -> &'static str {
-        ["ribbons", "blobs", "ink", "aurora", "paper", "chrome", "glass", "dunes", "threads", "contours", "stars", "dots"][self as usize]
+        ["ribbons", "blobs", "ink", "aurora", "paper", "chrome", "glass", "dunes", "threads", "contours", "stars", "dots", "planet", "valley", "crystal", "island", "city", "diorama"][self as usize]
     }
 
     pub fn title(self) -> &'static str {
-        ["Ribbons", "Blobs", "Ink", "Aurora", "Paper", "Chrome", "Glass", "Dunes", "Threads", "Contours", "Stars", "Dots"][self as usize]
+        ["Ribbons", "Blobs", "Ink", "Aurora", "Paper", "Chrome", "Glass", "Dunes", "Threads", "Contours", "Stars", "Dots", "Planet", "Valley", "Crystal", "Island", "City", "Diorama"][self as usize]
     }
 
     /// The first of its looks in the library.
@@ -100,7 +113,7 @@ impl Paint {
 
     /// Fine lines and dots shimmer when they are drawn small and stretched. These styles are cheap enough without.
     pub fn fine(&self) -> bool {
-        self.pics.is_none() && matches!(self.style, Style::Glass | Style::Threads | Style::Contours | Style::Dots)
+        self.pics.is_none() && matches!(self.style, Style::Glass | Style::Threads | Style::Contours | Style::Dots | Style::City)
     }
 
     /// The style does not show, but two equal looks have to compare as equal.
@@ -234,7 +247,7 @@ impl Preset {
         let pair = if style == PICTURES { Some(Pics::parse(colors)?) } else { None };
         Some(Self {
             name: name.trim().into(),
-            style: if pair.is_some() { Style::Ribbons } else { Style::ALL.into_iter().find(|s| s.name() == style)? },
+            style: if pair.is_some() { Style::Ribbons } else { Style::every().find(|s| s.name() == style)? },
             colors: if pair.is_some() { None } else { unhex(colors) },
             pair,
             speed: percent(speed, SPEED)?,
@@ -353,7 +366,7 @@ impl Settings {
         let get = |k: &str| text.lines().filter_map(|l| l.split_once('=')).find(|(a, _)| a.trim() == k).map(|(_, v)| v.trim());
         let on = |k: &str, d: bool| get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
         Self {
-            style: Style::ALL.into_iter().find(|s| Some(s.name()) == get("style")).unwrap_or(Style::Ribbons),
+            style: Style::every().find(|s| Some(s.name()) == get("style")).unwrap_or(Style::Ribbons),
             colors: get("colors").and_then(unhex),
             mine: on("mine", false),
             pair: get("pair").and_then(Pics::parse),

@@ -37,7 +37,8 @@ A frame depends only on a `Look` (clock, pose, energy, and so on) and a `Paint` 
 | `src/app.rs` | the main loop, which makes the screen match the engine |
 | `src/gfx.rs` | the graphics device, drawing, reading frames back, pixel tests |
 | `src/scene.hlsl`, `src/styles/`, `src/pictures.hlsl` | the shaders, compiled by `build.rs` |
-| `src/looks.txt`, `src/library.rs`, `src/shelf.rs` | the built-in looks and their page |
+| `src/space.hlsl`, `src/scenes/` | the 3D places. Valley and City are made of triangles that the vertex shader works out by itself, the others are drawn per pixel |
+| `src/looks.txt`, `src/scenes.txt`, `src/library.rs`, `src/shelf.rs` | the built-in looks and their page |
 | `src/update.rs`, `src/about.rs` | looking for and installing updates, and the page for that and for uninstalling |
 | `src/pair.rs`, `src/album.rs`, `src/studio.rs` | your own pictures: reading, comparing, keeping |
 | `src/travel.rs`, `src/travel.hlsl`, `src/discs.rs`, `src/things.rs`, `src/model.rs` | Travel: finding the things in both pictures (with the model in `assets/model`), what went where, and the path |

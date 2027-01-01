@@ -9,13 +9,13 @@ Segue is a small Windows 11 app that turns your lock screen into your desktop: u
 ## What it does
 
 - **Plays when you unlock to the desktop.** If an app is open on a screen, that screen simply unlocks as usual. You can change this in Settings.
-- **105 built-in looks in 12 styles**, light and dark, all drawn by your PC while they play. Nothing extra to download.
+- **146 built-in looks in 18 styles**, light and dark, all drawn by your PC while they play. Nothing extra to download. Six of the styles are **3D places** where unlocking is a camera move: a planet, a valley, glass shapes, an island, a city and a paper diorama.
 - **Your own two pictures**, one for the lock screen and one for the desktop, with eleven ways to turn one into the other.
 - **Small reactions**, each with its own switch: plugging in the charger, low battery, music, the next song, time of day, a new device, coming back after a break. Your own pictures react too, and are exactly themselves again afterwards.
 - **Depth**, if you turn it on: near and far parts of the picture shift a little as you move the mouse over the desktop, as if you looked through a window.
 - **Stays out of the way.** It pauses in fullscreen games, and once the picture has settled nothing is drawn until something happens.
 
-![The Library page in Settings with some of the built-in looks](docs/library.jpg)
+![The Library page in Settings showing some of the 3D places](docs/library.jpg)
 
 ## Use your own two pictures
 

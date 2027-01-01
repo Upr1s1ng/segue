@@ -1953,6 +1953,7 @@ impl Panel {
                 self.show_reaction(id);
             }
             Id::Only(i) => {
+                self.lib.filter.scenes = i == shelf::SCENES;
                 self.lib.filter.style = i.checked_sub(1).and_then(|i| Style::ALL.get(i).copied());
                 self.sifted();
             }
@@ -3579,7 +3580,7 @@ mod tests {
         // Filters add up, and the wheel does not go too far.
         p.input(In::Wheel(-100.0));
         wait(&mut p, 1500.0);
-        assert!(p.lib.scroll == shelf::max_scroll(105) && p.lib.scroll > 0.0);
+        assert!(p.lib.scroll == shelf::max_scroll(library::looks().count()) && p.lib.scroll > 0.0);
         while p.redraw {
             p.draw().unwrap();
         }
@@ -3596,7 +3597,7 @@ mod tests {
         assert!(p.lib.list.is_empty() && p.count() == "No looks");
         p.draw().unwrap();
         click(&mut p, Id::Clear);
-        assert_eq!(p.lib.list.len(), 105);
+        assert_eq!(p.lib.list.len(), library::looks().count());
         p.input(In::Text(Id::Find, "dark blue".into()));
         assert!(p.lib.list.contains(&at("Ultramarine")));
         key(&mut p, VK_ESCAPE);
@@ -3676,10 +3677,11 @@ mod tests {
         assert_eq!(p.focus, Some(Id::Shelf(11)));
         key(&mut p, VK_END);
         wait(&mut p, 1500.0);
-        let last = p.item(Id::Shelf(104)).unwrap();
-        assert!(p.focus == Some(Id::Shelf(104)) && controls::seen(last) == last.r, "scrolls along");
+        let end = library::looks().count() - 1;
+        let last = p.item(Id::Shelf(end)).unwrap();
+        assert!(p.focus == Some(Id::Shelf(end)) && controls::seen(last) == last.r, "scrolls along");
         key(&mut p, VK_TAB);
-        assert_eq!(p.focus, Some(Id::Heart(104)));
+        assert_eq!(p.focus, Some(Id::Heart(end)));
         let mut seen = std::collections::HashSet::new();
         for _ in 0..12 {
             key(&mut p, VK_TAB);
@@ -3690,8 +3692,12 @@ mod tests {
             assert!(seen.contains(&id), "{id:?} in {seen:?}");
         }
         p.input(In::Focus(Id::Only(0)));
+        key(&mut p, VK_RIGHT);
+        key(&mut p, VK_SPACE);
+        assert!(p.lib.filter.scenes && p.lib.list.len() == library::looks().filter(|l| l.scene()).count(), "3D comes after All");
         (0..4).for_each(|_| key(&mut p, VK_RIGHT));
         key(&mut p, VK_SPACE);
+        assert!(!p.lib.filter.scenes);
         assert_eq!(p.lib.filter.style, Some(Style::Aurora));
         p.input(In::Key { vk: VK_F.0, shift: false, ctrl: true });
         assert_eq!(p.focus, Some(Id::Find));
@@ -3824,6 +3830,10 @@ mod tests {
             click(&mut p, Id::Library);
             p.input(In::Leave);
             full(&mut p, format!("{n}-library"));
+            click(&mut p, Id::Only(shelf::SCENES));
+            p.input(In::Leave);
+            full(&mut p, format!("{n}-library-3d"));
+            click(&mut p, Id::Only(0));
             let r = p.item(Id::Shelf(7)).unwrap().r;
             p.input(In::Move((r.x + 20.0) * 1.5, (r.y + 60.0) * 1.5));
             wait(&mut p, 1300.0);

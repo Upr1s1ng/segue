@@ -15,6 +15,16 @@ Average over a whole unlock at full quality, middle of three runs. Runs differ b
 | Paper | 3.8 | Stars | 3.0 |
 | Chrome | 2.9 | Dots | 2.3 |
 
+The 3D places (0.1.9), measured on another day when Ribbons took 3.4 ms:
+
+| Place | ms | Place | ms |
+|---|---|---|---|
+| Planet | 3.5 | Island | 3.2 |
+| Valley | 3.6 | City | 3.0 |
+| Crystal | 3.5 | Diorama | 3.8 |
+
+In the busiest quarter of a second they take 5 to 8 ms, so Segue may draw them smaller for a moment. They have not been measured on battery.
+
 Your own pictures (0.1.5): 3.3 to 7.0 ms per frame in the busiest quarter of a second of an unlock, depending on the transition, and 2.3 to 3.4 ms with Gentle on. Travel costs the most. The numbers swing with the clock of the graphics chip: the same transition can take half as long again a minute later.
 
 Your own picture reacting on the desktop (0.1.7): 1.4 ms per frame with music, at 30 frames a second or 20 with Gentle on, 2.8 to 3.6 ms with the wave of the charger, and nothing at all when nothing happens.
