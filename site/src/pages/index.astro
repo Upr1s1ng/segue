@@ -110,7 +110,7 @@ const data = { '@context': 'https://schema.org', '@type': 'SoftwareApplication',
             ))}
           </div>
           <p class="small">Nothing is uploaded. Both pictures stay in this tab, and it still works if you go offline now.</p>
-          <p class="small">The app has one more way that this page doesn’t: with <b>Travel</b>, a thing both pictures show, such as the Moon, moves from its old place to its new one.</p>
+          <p class="small">The app has five more ways that this page doesn’t. With <b>Travel</b>, a thing both pictures show, such as the Moon, moves from its old place to its new one. <b>Flight</b>, <b>Shape</b>, <b>Glow</b> and <b>Strokes</b> are for two pictures that have nothing in common.</p>
         </div>
         <div class="stage">
           <button id="screen" type="button"><canvas aria-hidden="true"></canvas><span>Unlock</span></button>
@@ -169,7 +169,7 @@ const data = { '@context': 'https://schema.org', '@type': 'SoftwareApplication',
               {[...styles].sort((x, y) => x.ms - y.ms).map((s) => <tr><th scope="row">{s.title}</th><td class="fill"><i style={`width:${((s.ms / FRAME) * 100).toFixed(1)}%`}></i></td><td>{s.ms.toFixed(1)} ms</td></tr>)}
             </tbody>
           </table>
-          <p class="small">Average over an unlock on one laptop: Ryzen 7 7730U with its built-in graphics, 1920 × 1080, plugged in. On battery it takes about twice as long. Your own pictures take 1.0 to 3.3 ms, or up to about 7 ms with Travel. We haven’t measured other PCs. <a href={`${REPO}/blob/main/docs/PERFORMANCE.md`}>All measurements</a></p>
+          <p class="small">Average over an unlock on one laptop: Ryzen 7 7730U with its built-in graphics, 1920 × 1080, plugged in. On battery it takes about twice as long. Your own pictures take 3 to 7 ms in the busiest moment, depending on the transition. We haven’t measured other PCs. <a href={`${REPO}/blob/main/docs/PERFORMANCE.md`}>All measurements</a></p>
           <p>If your PC can’t keep up, Segue draws less while things move. It pauses while a game fills the screen.</p>
         </div>
       </section>
